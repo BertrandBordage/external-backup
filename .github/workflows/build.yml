@@ -1,8 +1,10 @@
 name: build
 
 # Compile Sauvegarde externe pour Windows, Linux et macOS.
-# Déclenché manuellement (onglet Actions > build > Run workflow) ou en
-# poussant un tag "v...". Les exécutables sont dans les « artifacts » du build.
+# Déclenché manuellement (onglet Actions > build > Run workflow) : les
+# exécutables sont dans les « artifacts » du build.
+# Une étiquette "v..." publie en plus la version dans Releases ; le message
+# de l'étiquette (git tag -a) en est la description.
 
 on:
   workflow_dispatch:
@@ -47,3 +49,27 @@ jobs:
         with:
           name: sauvegarde-macos
           path: dist/sauvegarde-macos.zip
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [linux-windows, macos]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # message de l'étiquette
+      - uses: actions/download-artifact@v4
+        with:
+          path: artefacts
+      - name: Publier dans Releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" \
+            artefacts/sauvegarde-linux/sauvegarde-linux \
+            artefacts/sauvegarde-windows/sauvegarde-windows.exe \
+            artefacts/sauvegarde-macos/sauvegarde-macos.zip \
+            --title "Sauvegarde externe ${GITHUB_REF_NAME#v}" \
+            --notes-from-tag --verify-tag

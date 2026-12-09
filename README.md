@@ -22,13 +22,31 @@ disque. Rien n'est copié sans ce clic.
 - Noms de dossiers localisés conservés, sauvegardes récursives évitées,
   simulation, miroir strict (désactivé par défaut).
 
+## Installation
+
+1. Téléchargez, dans [Releases](https://github.com/BertrandBordage/external-backup/releases/latest),
+   le fichier de chaque système à prendre en charge : `sauvegarde-windows.exe`,
+   `sauvegarde-linux`, `sauvegarde-macos.zip` (à décompresser).
+2. Copiez-les à la racine du disque externe, formaté de préférence en
+   **exFAT** (lisible par les trois systèmes ; FAT32 refuse les fichiers de
+   plus de 4 Go).
+3. Ouvrez celui de l'ordinateur depuis le disque. Le premier lancement peut
+   demander une confirmation, les fichiers n'étant pas signés par Microsoft
+   ni par Apple :
+   - **Windows** : « Windows a protégé votre ordinateur » → « Informations
+     complémentaires » → « Exécuter quand même » ;
+   - **macOS** : si l'ouverture est refusée, Réglages Système →
+     Confidentialité et sécurité → « Ouvrir quand même » (jusqu'à macOS 14,
+     clic droit → Ouvrir suffit) ;
+   - **Linux** : si le fichier ne s'ouvre pas (disque formaté en ext4, par
+     exemple), clic droit → Propriétés → autoriser l'exécution.
+
 ## Organisation du dépôt
 
 | Chemin | Contenu |
 | --- | --- |
 | `src/` | l'application (Rust, interface [egui](https://github.com/emilk/egui)) |
 | `assets/` | icône, polices (Noto Sans, licence OFL) |
-| `disque/` | fichiers à placer à la racine du disque externe (mode d'emploi, lanceurs) |
 | `build.sh`, `build-macos.sh` | compilation des exécutables, dans `dist/` |
 | `.github/workflows/build.yml` | compilation par GitHub Actions |
 
@@ -36,7 +54,6 @@ disque. Rien n'est copié sans ce clic.
 
 ```
 sauvegarde-linux   sauvegarde-windows.exe   sauvegarde-macos.app
-LISEZMOI.txt       Lancer-Linux.sh          Lancer-Windows.bat
 alice portable/            ← un dossier par compte et par ordinateur
     Documents/  Images/  Téléchargements/  …
 bob PC-SALON/
@@ -56,9 +73,12 @@ sh build.sh
 
 macOS : `sh build-macos.sh` sur un Mac (application universelle).
 
-Sans machine sous la main : onglet **Actions** → **build** → **Run
-workflow** (ou pousser un tag `v…`) ; les trois exécutables sont dans les
-artifacts.
+Sans Mac sous la main : onglet **Actions** → **build** → **Run workflow** ;
+les trois exécutables sont dans les artifacts.
+
+Publier une version : `git tag -a v1.2.3 -m "description"` puis
+`git push origin v1.2.3`. Le message de l'étiquette devient la description
+de la version dans Releases, avec les trois fichiers à télécharger.
 
 ## Tests
 
