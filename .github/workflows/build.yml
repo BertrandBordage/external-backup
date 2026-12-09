@@ -1,0 +1,49 @@
+name: build
+
+# Compile Sauvegarde externe pour Windows, Linux et macOS.
+# Déclenché manuellement (onglet Actions > build > Run workflow) ou en
+# poussant un tag "v...". Les exécutables sont dans les « artifacts » du build.
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - 'v*'
+
+jobs:
+  linux-windows:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-gnu
+      - name: Outils de compilation croisée (zig)
+        run: |
+          python3 -m venv .venv
+          .venv/bin/pip install ziglang
+          cargo install --locked cargo-zigbuild
+      - name: Compiler Linux et Windows
+        run: sh build.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sauvegarde-linux
+          path: dist/sauvegarde-linux
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sauvegarde-windows
+          path: dist/sauvegarde-windows.exe
+
+  macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Compiler l'app macOS (universelle)
+        run: sh build-macos.sh
+      # Le .app est livré dans un zip créé par ditto, qui conserve les droits
+      # d'exécution : décompressez-le puis placez sauvegarde-macos.app sur le disque.
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sauvegarde-macos
+          path: dist/sauvegarde-macos.zip

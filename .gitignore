@@ -1,0 +1,5 @@
+# compilation
+/target/
+/dist/
+# zig (outil de compilation croisée), installé localement
+/.venv/

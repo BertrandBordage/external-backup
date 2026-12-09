@@ -1,0 +1,73 @@
+===========================================================================
+  SAUVEGARDE EXTERNE  —  sauvegarde de vos dossiers sur ce disque
+  (Windows / Linux / macOS)
+===========================================================================
+
+À QUOI ÇA SERT
+--------------
+Ce programme se trouve sur le disque externe et s'ouvre depuis lui. La
+fenêtre montre les dossiers de l'ordinateur (Documents, Bureau, Images,
+Téléchargements, Musique, Vidéos…) et, pour chacun, s'il est à jour sur le
+disque. Un clic sur « Démarrer la sauvegarde » les copie ici, dans :
+
+    Sauvegardes/<nom-de-l-ordinateur>/<nom-d-utilisateur>/
+
+Seuls les fichiers nouveaux ou modifiés sont recopiés : après la première
+fois, les sauvegardes sont rapides. Rien n'est copié sans votre clic.
+
+
+OUVRIR LE PROGRAMME
+-------------------
+• Windows : double-cliquez sur « sauvegarde-windows.exe ». Si Windows affiche
+            « Windows a protégé votre ordinateur », cliquez sur « Informations
+            complémentaires » puis « Exécuter quand même ».
+• Linux   : double-cliquez sur « sauvegarde-linux », ou sur « Lancer-Linux.sh »
+            si le fichier ne s'ouvre pas.
+• macOS   : ouvrez « sauvegarde-macos.app ». La première fois : clic droit
+            > Ouvrir (l'application n'est pas signée par Apple).
+
+
+CE QUE MONTRE LA FENÊTRE
+------------------------
+• Disque de sauvegarde : où sont rangées les copies, la place libre, la
+  place que la sauvegarde va prendre, et l'état de santé du disque.
+  « Vérifier les copies » relit toutes les copies et les compare aux fichiers
+  de l'ordinateur ; s'il y a des différences, vous pouvez ouvrir l'original et
+  la copie pour les comparer, puis les recopier.
+• Dossiers à sauvegarder : les dossiers de l'ordinateur, cochés ou non, avec
+  leur état (« À jour », « 12 à copier », « Jamais sauvegardé »…), et l'état
+  de santé du disque de l'ordinateur. « Ajouter un dossier… » pour en
+  sauvegarder un autre.
+• Simulation : montre ce qui serait copié, sans rien écrire.
+
+Chaque fichier copié est relu sur le disque et comparé à l'original. Si le
+disque est plein, la sauvegarde s'arrête proprement : libérez de la place et
+relancez-la, elle reprend là où elle s'était arrêtée.
+
+
+OPTIONS AVANCÉES
+----------------
+• Miroir strict : supprime aussi du disque les fichiers effacés de
+  l'ordinateur. Désactivé par défaut : sinon, rien n'est jamais effacé.
+• Tolérance sur les dates : laissez 2 secondes (exFAT arrondit les dates).
+• Ouvrir au branchement du disque : sur cet ordinateur, la fenêtre s'ouvre
+  toute seule quand le disque est branché et prépare la sauvegarde. La copie
+  attend toujours votre clic. À activer une fois par ordinateur.
+
+
+OÙ SONT LES CHOSES
+------------------
+• Sauvegardes/       vos copies, un dossier par ordinateur et par utilisateur
+• Sauvegardes/_journaux/   le détail de chaque sauvegarde
+• .backup_tool/      les réglages et la liste des dossiers (dossier caché)
+
+
+À SAVOIR
+--------
+• Formatez le disque en exFAT : il fonctionne avec Windows, Linux et macOS.
+  Le format FAT32 n'accepte pas les fichiers de plus de 4 Go.
+• Les noms de fichiers interdits sur exFAT (caractères < > : " / \ | ? *)
+  sont adaptés à la copie.
+• Les liens symboliques ne sont pas suivis.
+• Une sauvegarde sur le disque de l'ordinateur lui-même ne protège pas d'une
+  panne de ce disque : utilisez un disque externe.
