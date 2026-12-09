@@ -14,10 +14,6 @@ pub const APP_VERSION: &str = "2.0";
 pub const CONFIG_DIRNAME: &str = ".backup_tool";
 /// Journaux, dans le dossier caché des réglages.
 pub const LOGS_DIRNAME: &str = "journaux";
-/// Ancienne organisation : Sauvegardes/<ordinateur>/<utilisateur>/…,
-/// journaux dans Sauvegardes/_journaux/.
-const OLD_BACKUP_DIRNAME: &str = "Sauvegardes";
-const OLD_LOGS_DIRNAME: &str = "_journaux";
 
 /// Dossier contenant l'exécutable : c'est la racine du disque externe, où
 /// vivent la configuration et les sauvegardes.
@@ -93,19 +89,6 @@ pub fn fmt_int(n: u64) -> String {
 /// Accord simple : « 1 fichier », « 3 fichiers ».
 pub fn plural(n: u64, one: &str, many: &str) -> String {
     format!("{} {}", fmt_int(n), if n <= 1 { one } else { many })
-}
-
-/// Nom affiché d'une catégorie (la catégorie elle-même, stable et en anglais,
-/// reste le nom du dossier dans la sauvegarde).
-pub fn display_name(category: &str) -> &str {
-    match category {
-        "Desktop" => "Bureau",
-        "Pictures" => "Images",
-        "Downloads" => "Téléchargements",
-        "Music" => "Musique",
-        "Videos" => "Vidéos",
-        other => other,
-    }
 }
 
 /// Nom d'un dossier tel que l'utilisateur le voit dans son gestionnaire de
@@ -415,10 +398,9 @@ fn known_folder(category: &str) -> Option<PathBuf> {
     }
 }
 
-/// Retourne la liste (catégorie, chemin source) des dossiers perso trouvés.
-/// La catégorie (ASCII, stable) sert de nom de dossier côté sauvegarde, pour
-/// rester cohérent d'une machine à l'autre même si le dossier source est
-/// localisé (ex. « Bureau » -> catégorie « Desktop »).
+/// Dossiers personnels trouvés : (catégorie anglaise, chemin). La catégorie
+/// sert à les retrouver ; le nom affiché et celui de la sauvegarde sont le
+/// nom localisé du dossier (voir `folder_category`).
 pub fn detect_personal_folders() -> Vec<(String, String)> {
     let home = home_dir();
     let xdg = read_xdg_dirs(&home);
@@ -449,7 +431,7 @@ pub fn detect_personal_folders() -> Vec<(String, String)> {
         }
 
         if candidate.is_none() {
-            // Comme le script Python : la dernière définition de la clé gagne.
+            // la dernière définition de la clé gagne
             if let Some((_, v)) = xdg.iter().rev().find(|(k, _)| k == xdg_key)
                 && Path::new(v).is_dir() {
                     candidate = Some(PathBuf::from(v));
@@ -473,7 +455,6 @@ pub fn detect_personal_folders() -> Vec<(String, String)> {
 }
 
 fn user_name() -> String {
-    // Même ordre que getpass.getuser() en Python.
     ["LOGNAME", "USER", "LNAME", "USERNAME"]
         .iter()
         .filter_map(|k| std::env::var(k).ok())
@@ -534,51 +515,8 @@ pub fn hide(#[allow(unused)] dir: &Path) {
     }
 }
 
-/// Passe de l'ancienne organisation à la nouvelle, pour tous les
-/// ordinateurs présents sur le disque : Sauvegardes/<machine>/<utilisateur>/
-/// devient « <utilisateur> <machine>/ » à côté de l'exécutable, et les
-/// journaux vont dans le dossier caché. Simples renommages : rien n'est
-/// recopié. Un dossier dont le nouveau nom est déjà pris reste en place.
-/// Renvoie les noms des dossiers de sauvegarde créés.
-pub fn migrate_layout(app: &Path) -> Vec<String> {
-    let old = app.join(OLD_BACKUP_DIRNAME);
-    let mut moved = Vec::new();
-    let Ok(hosts) = std::fs::read_dir(&old) else { return moved };
-    for h in hosts.flatten() {
-        if !h.file_type().is_ok_and(|t| t.is_dir()) {
-            continue;
-        }
-        let host = h.file_name().to_string_lossy().into_owned();
-        if host == OLD_LOGS_DIRNAME {
-            let logs = app.join(CONFIG_DIRNAME).join(LOGS_DIRNAME);
-            let _ = std::fs::create_dir_all(&logs);
-            for f in std::fs::read_dir(h.path()).into_iter().flatten().flatten() {
-                let target = logs.join(f.file_name());
-                if !target.exists() {
-                    let _ = std::fs::rename(f.path(), target);
-                }
-            }
-            let _ = std::fs::remove_dir(h.path());
-            continue;
-        }
-        for u in std::fs::read_dir(h.path()).into_iter().flatten().flatten() {
-            if !u.file_type().is_ok_and(|t| t.is_dir()) {
-                continue;
-            }
-            let name = backup_folder_name(&u.file_name().to_string_lossy(), &host);
-            let target = app.join(&name);
-            if !target.exists() && std::fs::rename(u.path(), &target).is_ok() {
-                moved.push(name);
-            }
-        }
-        let _ = std::fs::remove_dir(h.path()); // seulement s'il est vide
-    }
-    let _ = std::fs::remove_dir(&old);
-    moved
-}
-
 // --------------------------------------------------------------------------
-// Configuration (.backup_tool/config.json), même format que la version Python
+// Configuration (.backup_tool/config.json)
 // --------------------------------------------------------------------------
 
 pub fn config_path() -> PathBuf {
@@ -622,36 +560,6 @@ mod tests {
         }
         assert!(dir.file_name().unwrap().to_string_lossy().starts_with('.'));
         std::fs::remove_dir_all(dir.parent().unwrap()).unwrap();
-    }
-
-    #[test]
-    fn old_layout_is_moved_not_copied() {
-        let app = std::env::temp_dir().join(format!("sauvegarde-migration-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&app);
-        let old = app.join("Sauvegardes");
-        std::fs::create_dir_all(old.join("portable/alice/Documents")).unwrap();
-        std::fs::write(old.join("portable/alice/Documents/a.txt"), "a").unwrap();
-        std::fs::create_dir_all(old.join("fixe/bob/Images")).unwrap();
-        std::fs::create_dir_all(old.join("_journaux")).unwrap();
-        std::fs::write(old.join("_journaux/sauvegarde-1.log"), "journal").unwrap();
-        // nouveau nom déjà pris : on ne mélange rien
-        std::fs::create_dir_all(old.join("fixe/carol")).unwrap();
-        std::fs::create_dir_all(app.join("carol fixe")).unwrap();
-
-        let mut moved = migrate_layout(&app);
-        moved.sort();
-        assert_eq!(moved, ["alice portable", "bob fixe"]);
-        assert_eq!(std::fs::read_to_string(app.join("alice portable/Documents/a.txt")).unwrap(), "a");
-        assert!(app.join("bob fixe/Images").is_dir());
-        assert_eq!(std::fs::read_to_string(app.join(".backup_tool/journaux/sauvegarde-1.log")).unwrap(), "journal");
-        assert!(old.join("fixe/carol").is_dir(), "laissé en place");
-        assert!(!old.join("portable").exists() && !old.join("_journaux").exists());
-        // une seconde fois : rien à faire
-        assert!(migrate_layout(&app).is_empty());
-        std::fs::remove_dir_all(old.join("fixe/carol")).unwrap();
-        migrate_layout(&app);
-        assert!(!old.exists(), "ancien dossier vide retiré");
-        std::fs::remove_dir_all(&app).unwrap();
     }
 
     #[test]

@@ -12,10 +12,6 @@ use std::path::{Path, PathBuf};
 
 pub const APP_ID: &str = "external-backup";
 
-/// Identifiant des versions précédentes (« Sauvegarde portable ») : leurs
-/// fichiers sont retirés.
-const OLD_ID: &str = "sauvegarde-portable";
-
 const ICONS: [(u32, &[u8]); 4] = [
     (32, include_bytes!("../assets/icon/icon-32.png")),
     (48, include_bytes!("../assets/icon/icon-48.png")),
@@ -99,15 +95,7 @@ fn install_into(data_home: &Path, exe: &Path) -> std::io::Result<()> {
     let launcher = data_home.join(format!("{APP_ID}/lancer.sh"));
     write_if_changed(&launcher, script(exe).as_bytes())?;
     let desktop = data_home.join(format!("applications/{APP_ID}.desktop"));
-    write_if_changed(&desktop, entry(&launcher, &main_icon).as_bytes())?;
-    // anciens fichiers, sous le nom précédent du logiciel
-    for (size, _) in ICONS {
-        let _ = std::fs::remove_file(data_home.join(format!("icons/hicolor/{size}x{size}/apps/{OLD_ID}.png")));
-    }
-    let _ = std::fs::remove_file(data_home.join(format!("applications/{OLD_ID}.desktop")));
-    let _ = std::fs::remove_file(data_home.join(format!("{OLD_ID}/lancer.sh")));
-    let _ = std::fs::remove_dir(data_home.join(OLD_ID));
-    Ok(())
+    write_if_changed(&desktop, entry(&launcher, &main_icon).as_bytes())
 }
 
 /// Installe (ou met à jour) l'icône et le lanceur ; les erreurs sont sans
@@ -132,18 +120,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("sauvegarde-desktop-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let exe = Path::new("/media/alice/MON DISQUE/sauvegarde-linux");
-        // fichiers laissés par l'ancien nom du logiciel
-        let old = [
-            dir.join("applications/sauvegarde-portable.desktop"),
-            dir.join("sauvegarde-portable/lancer.sh"),
-            dir.join("icons/hicolor/48x48/apps/sauvegarde-portable.png"),
-        ];
-        for f in &old {
-            std::fs::create_dir_all(f.parent().unwrap()).unwrap();
-            std::fs::write(f, "ancien").unwrap();
-        }
         install_into(&dir, exe).unwrap();
-        assert!(old.iter().all(|f| !f.exists()) && !dir.join("sauvegarde-portable").exists());
         let file = dir.join("applications/external-backup.desktop");
         let text = std::fs::read_to_string(&file).unwrap();
         assert!(text.contains("StartupWMClass=external-backup"));

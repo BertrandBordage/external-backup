@@ -44,9 +44,6 @@ struct Row {
     path: String,
     enabled: bool,
     status: FolderStatus,
-    /// anciens noms du dossier sur le disque, à reprendre lors de la
-    /// prochaine sauvegarde (ex. « Downloads » devenu « Téléchargements »)
-    legacy: Vec<String>,
 }
 
 /// Bilan mémorisé de la dernière sauvegarde réussie d'un dossier.
@@ -505,26 +502,12 @@ impl App {
     }
 
     // ---------- noms des dossiers sur le disque ----------
-    /// Donne à chaque dossier de sauvegarde le nom localisé de sa source
-    /// (« Téléchargements » plutôt que « Downloads »). L'ancien nom est
-    /// gardé pour renommer la sauvegarde existante au lieu de la recopier.
-    /// Renvoie `true` si un nom a changé.
-    fn localize_rows(&mut self) -> bool {
-        let mut changed = false;
-        for i in 0..self.rows.len() {
-            let Some(name) = folder_category(Path::new(&self.rows[i].path)) else { continue };
-            let id = self.rows[i].id;
-            let name = self.unique_category(&name, id);
-            let row = &mut self.rows[i];
-            if name != row.category {
-                let old = std::mem::replace(&mut row.category, name);
-                if !row.legacy.contains(&old) {
-                    row.legacy.push(old);
-                }
-                changed = true;
-            }
-        }
-        changed
+    /// Ajoute un dossier sous son nom tel que l'utilisateur le voit
+    /// (« Téléchargements » plutôt que « Downloads »), rendu unique.
+    fn add_named_row(&mut self, fallback: &str, path: String) {
+        let name = folder_category(Path::new(&path)).unwrap_or_else(|| fallback.to_string());
+        let name = self.unique_category(&name, u64::MAX);
+        self.add_row(name, path, true);
     }
 
     /// Nom non encore pris par un autre dossier (les disques exFAT ignorent
@@ -545,7 +528,7 @@ impl App {
     fn add_row(&mut self, category: String, path: String, enabled: bool) -> &mut Row {
         let id = self.next_id;
         self.next_id += 1;
-        self.rows.push(Row { id, category, path, enabled, status: FolderStatus::default(), legacy: Vec::new() });
+        self.rows.push(Row { id, category, path, enabled, status: FolderStatus::default() });
         self.rows.last_mut().unwrap()
     }
 
@@ -574,8 +557,7 @@ impl App {
                     id: r.id,
                     category: r.category.clone(),
                     src: PathBuf::from(&r.path),
-                    legacy: r.legacy.clone(),
-                });
+                    });
             }
         }
         if jobs.is_empty() {
@@ -645,18 +627,12 @@ impl App {
                     s.get("enabled").and_then(Value::as_bool).unwrap_or(true),
                 );
                 row.status.saved = saved;
-                if let Some(Value::Array(old)) = s.get("previous_names") {
-                    row.legacy = old.iter().filter_map(Value::as_str).map(str::to_string).collect();
-                }
             }
         }
         if self.rows.is_empty() {
             for (category, path) in detect_personal_folders() {
-                self.add_row(category, path, true);
+                self.add_named_row(&category, path);
             }
-        }
-        if self.localize_rows() {
-            self.persist_config();
         }
         self.strict_mirror = cfg.get("strict_mirror").and_then(Value::as_bool).unwrap_or(false);
         self.window = cfg.get("window").and_then(|v| v.as_f64()).map_or(2, |w| w.clamp(0.0, 10.0) as u32);
@@ -692,10 +668,7 @@ impl App {
             .iter()
             .map(|r| {
                 let mut v = json!({"category": r.category, "path": r.path, "enabled": r.enabled});
-                // bilan de la dernière sauvegarde du dossier (ignoré par la version Python)
-                if !r.legacy.is_empty() {
-                    v["previous_names"] = json!(r.legacy);
-                }
+                // bilan de la dernière sauvegarde du dossier
                 if let Some(s) = &r.status.saved {
                     v["last_backup"] = json!(s.when);
                     v["files"] = json!(s.files);
@@ -814,7 +787,6 @@ impl App {
                 id: r.id,
                 category: r.category.clone(),
                 src: PathBuf::from(&r.path),
-                legacy: r.legacy.clone(),
             });
         }
         let is_repair = repair.is_some();
@@ -1302,7 +1274,7 @@ impl App {
                     .rows
                     .iter()
                     .filter_map(|id| self.rows.iter().find(|r| r.id == *id && r.enabled))
-                    .map(|r| display_name(&r.category))
+                    .map(|r| r.category.as_str())
                     .collect::<Vec<_>>();
                 (s, names)
             })
@@ -1415,7 +1387,7 @@ impl App {
         let view = status_view(&self.rows[i], self.strict_mirror, self.analysis.is_some());
         let overlap = self.overlap(&self.rows[i]);
         let row = &mut self.rows[i];
-        let name = display_name(&row.category).to_string();
+        let name = row.category.as_str().to_string();
         let missing = view.chip == "Introuvable";
         let mut action = None;
 
@@ -1867,7 +1839,7 @@ impl App {
             parts.join("  ·  ")
         };
         // fichiers à montrer : différences (contrôle), sinon erreurs
-        let name_of = |id: u64| self.rows.iter().find(|r| r.id == id).map_or("?", |r| display_name(&r.category));
+        let name_of = |id: u64| self.rows.iter().find(|r| r.id == id).map_or("?", |r| r.category.as_str());
         // (les copies différentes sont affichées avec leurs liens, plus bas)
         let lines: Vec<String> = if (verify && mismatched > 0) || s.disk_full {
             Vec::new()
@@ -2063,7 +2035,7 @@ impl App {
                         ui.set_width(ui.available_width());
                         egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
                             for m in &o.stats.mismatched {
-                                let name = self.rows.iter().find(|r| r.id == m.id).map_or("?", |r| display_name(&r.category));
+                                let name = self.rows.iter().find(|r| r.id == m.id).map_or("?", |r| r.category.as_str());
                                 ui.horizontal(|ui| {
                                     let w = ui.available_width() - 140.0;
                                     let (r, resp) = ui.allocate_exact_size(vec2(w, 38.0), Sense::hover());
@@ -2112,11 +2084,11 @@ impl App {
 
         let jobs: Vec<&Row> = self.rows.iter().filter(|r| r.enabled).collect();
         let missing: Vec<&str> =
-            jobs.iter().filter(|r| !Path::new(&r.path).is_dir()).map(|r| display_name(&r.category)).collect();
+            jobs.iter().filter(|r| !Path::new(&r.path).is_dir()).map(|r| r.category.as_str()).collect();
         let overlaps: Vec<(Overlap, &str)> = jobs
             .iter()
             .filter(|r| Path::new(&r.path).is_dir())
-            .map(|r| (self.overlap(r), display_name(&r.category)))
+            .map(|r| (self.overlap(r), r.category.as_str()))
             .filter(|(o, _)| *o != Overlap::None)
             .collect();
         let inside: Vec<&str> =
@@ -2134,14 +2106,14 @@ impl App {
                     for r in &jobs {
                         let w = ui.available_width();
                         let (rect, _) = ui.allocate_exact_size(vec2(w, 40.0), Sense::hover());
-                        let gone = !Path::new(&r.path).is_dir() || inside.contains(&display_name(&r.category));
+                        let gone = !Path::new(&r.path).is_dir() || inside.contains(&r.category.as_str());
                         let color = if gone { p.warning } else { p.accent };
                         let ic = Rect::from_center_size(pos2(rect.left() + 9.0, rect.center().y), Vec2::splat(16.0));
                         theme::icon(ui.painter(), Icon::Folder, ic, color);
                         let x = rect.left() + 28.0;
                         let tw = rect.right() - x;
                         let name_col = if gone { p.muted } else { p.text };
-                        let name = display_name(&r.category);
+                        let name = r.category.as_str();
                         theme::paint_text(ui, pos2(x, rect.top() + 2.0), name, semibold(13.5), name_col, tw);
                         theme::paint_text(ui, pos2(x, rect.top() + 21.0), &r.path, regular(12.0), p.muted, tw);
                     }
@@ -2201,24 +2173,6 @@ impl App {
                 if inside.len() > 1 { "s" } else { "" },
             );
             notice(ui, Icon::Warning, p.warning, p.warning_soft, &txt);
-        }
-        // anciens dossiers (noms anglais) repris sous leur nom localisé
-        let renames: Vec<String> = jobs
-            .iter()
-            .filter(|r| !self.dest.join(sanitize(&r.category)).exists())
-            .filter_map(|r| {
-                let old = r.legacy.iter().find(|l| self.dest.join(sanitize(l)).is_dir())?;
-                Some(format!("« {} » en « {} »", sanitize(old), sanitize(&r.category)))
-            })
-            .collect();
-        if !renames.is_empty() && !self.dry_run {
-            let txt = format!(
-                "Sur le disque, {} renommé{} pour suivre les noms de cet ordinateur : {}. Rien ne sera recopié pour autant.",
-                if renames.len() > 1 { "des dossiers seront" } else { "un dossier sera" },
-                if renames.len() > 1 { "s" } else { "" },
-                renames.join(", ")
-            );
-            notice(ui, Icon::Info, p.accent, p.accent_soft, &txt);
         }
         if !contains.is_empty() {
             let txt = format!(
@@ -2453,18 +2407,6 @@ fn main() -> eframe::Result {
         return Ok(()); // déjà ouvert : rien à faire
     }
     ensure_config_dir();
-    // ancienne organisation (Sauvegardes/<machine>/<utilisateur>/) : seulement
-    // si aucune autre fenêtre n'utilise ce disque
-    if matches!(lock, Some(Some(_))) {
-        let moved = migrate_layout(app_dir());
-        if !moved.is_empty() {
-            let mut cfg = load_config();
-            let mut known: Vec<Value> = cfg.get("backup_folders").and_then(Value::as_array).cloned().unwrap_or_default();
-            known.extend(moved.into_iter().map(Value::from).filter(|v| !known.contains(v)).collect::<Vec<_>>());
-            cfg.insert("backup_folders".into(), Value::Array(known));
-            save_config(&cfg);
-        }
-    }
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title(APP_NAME)
@@ -2546,33 +2488,12 @@ mod tests {
             std::fs::create_dir_all(base.join(d)).unwrap();
         }
         let mut app = App::empty(base.join("dst"));
-        app.add_row("Downloads".into(), base.join("Téléchargements").display().to_string(), true);
-        app.add_row("Documents".into(), base.join("Documents").display().to_string(), true);
-        app.add_row("Projets".into(), base.join("autre/Documents").display().to_string(), true);
-        app.add_row("Music".into(), base.join("Musique-absente").display().to_string(), true);
-        assert!(app.localize_rows());
+        app.add_named_row("Downloads", base.join("Téléchargements").display().to_string());
+        app.add_named_row("Documents", base.join("Documents").display().to_string());
+        app.add_named_row("Documents", base.join("autre/Documents").display().to_string());
+        app.add_named_row("Musique", base.join("Musique-absente").display().to_string());
         let names: Vec<&str> = app.rows.iter().map(|r| r.category.as_str()).collect();
-        assert_eq!(names, ["Téléchargements", "Documents", "Documents 2", "Music"]);
-        assert_eq!(app.rows[0].legacy, ["Downloads"]);
-        assert!(app.rows[1].legacy.is_empty());
-        assert_eq!(app.rows[2].legacy, ["Projets"]);
-        assert!(!app.localize_rows(), "stable au second passage");
-
-        // une ancienne sauvegarde « Downloads » : annoncée, puis renommée au clic
-        let dest = base.join("dst");
-        std::fs::write(base.join("Téléchargements/t.txt"), "t").unwrap();
-        std::fs::create_dir_all(dest.join("Downloads")).unwrap();
-        app.rows.truncate(1);
-        let mut h = harness(app);
-        wait_check(&mut h);
-        h.get_by_label("Démarrer la sauvegarde").click();
-        h.run_steps(6);
-        assert!(h.query_by_label_contains("« Downloads » en « Téléchargements »").is_some());
-        h.get_by_label("Annuler").click();
-        h.run_steps(6);
-        run_backup(&mut h);
-        assert!(!dest.join("Downloads").exists());
-        assert!(dest.join("Téléchargements/t.txt").is_file());
+        assert_eq!(names, ["Téléchargements", "Documents", "Documents 2", "Musique"]);
         std::fs::remove_dir_all(&base).unwrap();
     }
 
@@ -2588,9 +2509,9 @@ mod tests {
         let dest = src.join("Disque/moi pc");
 
         let mut app = App::empty(dest.clone());
-        app.add_row("Downloads".into(), src.display().to_string(), true);
-        app.add_row("Documents".into(), dest.join("Downloads").display().to_string(), true);
-        std::fs::create_dir_all(dest.join("Downloads")).unwrap();
+        app.add_row("Téléchargements".into(), src.display().to_string(), true);
+        app.add_row("Documents".into(), dest.join("Téléchargements").display().to_string(), true);
+        std::fs::create_dir_all(dest.join("Téléchargements")).unwrap();
         let mut h = harness(app);
         wait_check(&mut h);
         let view = |h: &Harness<'static, App>, i: usize| {
@@ -2612,8 +2533,8 @@ mod tests {
             assert_eq!(view(&h, 0).chip, "À jour");
             assert!(view(&h, 0).detail.contains("sauvegardes exclues"));
         }
-        assert!(dest.join("Downloads/a.txt").exists());
-        assert!(!dest.join("Downloads/Disque").exists(), "copie récursive");
+        assert!(dest.join("Téléchargements/a.txt").exists());
+        assert!(!dest.join("Téléchargements/Disque").exists(), "copie récursive");
         assert_eq!(h.state().outcome.as_ref().unwrap().stats.copied, 0);
         // nouvelle vérification : toujours à jour (la sauvegarde ne se voit pas elle-même)
         h.get_by_label("Actualiser").click();
@@ -2635,14 +2556,14 @@ mod tests {
         std::fs::write(src.join("b.jpg"), vec![2u8; 50_000]).unwrap();
         let dest = base.join("Disque/moi pc");
         let mut app = App::empty(dest.clone());
-        app.add_row("Pictures".into(), src.display().to_string(), true);
+        app.add_row("Images".into(), src.display().to_string(), true);
         let mut h = harness(app);
         wait_check(&mut h);
         run_backup(&mut h);
         assert!(h.query_by_label_contains("2 fichiers copiés et vérifiés").is_some());
 
         // corruption silencieuse sur le disque (taille et date inchangées)
-        let bad = dest.join("Pictures/b.jpg");
+        let bad = dest.join("Images/b.jpg");
         let t = std::fs::metadata(&bad).unwrap().modified().unwrap();
         let mut d = std::fs::read(&bad).unwrap();
         d[40_000] = 9;
@@ -2666,7 +2587,7 @@ mod tests {
         let ms = h.state().outcome.as_ref().unwrap().stats.mismatched.clone();
         assert_eq!(ms.len(), 1);
         assert_eq!((ms[0].id, ms[0].rel.clone(), ms[0].diff), (id, PathBuf::from("b.jpg"), Some((40_000, 1))));
-        assert_eq!(ms[0].copy, dest.join("Pictures/b.jpg"));
+        assert_eq!(ms[0].copy, dest.join("Images/b.jpg"));
         assert!(h.query_by_label("Original").is_some() && h.query_by_label("Copie").is_some());
         assert_eq!(h.state().rows[0].status.report.mismatched, 1);
         assert_eq!(h.state().last_verify.as_ref().map(|v| (v.identical, v.mismatched)), Some((1, 1)));
@@ -2696,7 +2617,7 @@ mod tests {
 
         let mut app = App::empty(dest.clone());
         app.add_row("Documents".into(), src.display().to_string(), true);
-        app.add_row("Desktop".into(), base.join("nope").display().to_string(), true);
+        app.add_row("Bureau".into(), base.join("nope").display().to_string(), true);
         let mut h = harness(app);
         wait_check(&mut h);
         // vérification au démarrage : rien n'est encore sur le disque
@@ -2707,7 +2628,6 @@ mod tests {
         assert_eq!(view(&h, 0).chip, "Jamais sauvegardé");
         assert_eq!(view(&h, 1).chip, "Introuvable");
         assert!(!dest.exists(), "la vérification ne doit rien écrire");
-        // nom affiché en français
         assert!(h.query_by_label("Sauvegarder Bureau").is_some());
 
         h.get_by_label("Démarrer la sauvegarde").click();
@@ -2749,7 +2669,7 @@ mod tests {
     fn ui_toggle_remove_and_nothing_checked() {
         let mut app = App::empty(PathBuf::from("dest"));
         app.add_row("Documents".into(), "/x".into(), true);
-        app.add_row("Music".into(), "/y".into(), false);
+        app.add_row("Musique".into(), "/y".into(), false);
         let mut h = harness(app);
         wait_check(&mut h);
         // clic sur la ligne : décoche
@@ -2775,7 +2695,7 @@ mod tests {
             id: a.rows[2].id,
             rel: rel.into(),
             original: base.join(rel),
-            copy: a.dest.join("Pictures").join(rel),
+            copy: a.dest.join("Images").join(rel),
             size,
             diff,
         };
@@ -2798,13 +2718,12 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
         let make = || {
             let mut app = App::empty(PathBuf::from("/media/alice/DISQUE/alice portable"));
-            for (c, n) in [("Documents", "Documents"), ("Desktop", "Bureau"), ("Pictures", "Images"),
-                           ("Downloads", "Téléchargements"), ("Music", "Musique"), ("Videos", "Vidéos")] {
+            for n in ["Documents", "Bureau", "Images", "Téléchargements", "Musique", "Vidéos"] {
                 let d = base.join(n);
-                if c != "Music" {
+                if n != "Musique" {
                     std::fs::create_dir_all(&d).unwrap();
                 }
-                app.add_row(c.into(), d.display().to_string(), c != "Videos");
+                app.add_row(n.into(), d.display().to_string(), n != "Vidéos");
             }
             app.analysis_started = true; // pas de vérification réelle : états fabriqués ci-dessous
             app.space = Some(Space { free: 812 << 30, total: 2000 << 30, block: 128 << 10 });

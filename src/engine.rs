@@ -145,10 +145,6 @@ pub struct Job {
     pub id: u64,
     pub category: String,
     pub src: PathBuf,
-    /// anciens noms du dossier sur le disque (ex. « Downloads » avant
-    /// « Téléchargements ») : une sauvegarde existante est renommée au lieu
-    /// d'être recopiée entièrement
-    pub legacy: Vec<String>,
 }
 
 pub struct Params {
@@ -306,8 +302,7 @@ struct Entry {
 
 struct Scanned {
     job: Job,
-    /// nom du dossier sur le disque (le nom actuel, ou un ancien nom tant
-    /// qu'il n'a pas été renommé : vérification et simulation)
+    /// nom du dossier sur le disque
     dest_name: String,
     files: Vec<Entry>,
     unreadable: Vec<PathBuf>,
@@ -578,7 +573,7 @@ impl<F: Fn(Msg)> Worker<F> {
         }
         // seuls les dossiers existants comptent (le bilan les dénombre)
         let skip: Vec<PathBuf> = skip.into_iter().filter(|k| k.is_dir()).collect();
-        let dest_name = self.adopt_legacy(&job);
+        let dest_name = sanitize(&job.category);
         (self.send)(Msg::Folder(job.id, Phase::Scanning, FolderReport::default()));
         let (files, total, unreadable) = self.scan(job.id, &job.src, &skip);
         let report = FolderReport {
@@ -596,41 +591,6 @@ impl<F: Fn(Msg)> Worker<F> {
             self.log(format!("    (dossier de la sauvegarde elle-même, non recopié) {}", d.display()));
         }
         Some(Scanned { job, dest_name, files, unreadable, report })
-    }
-
-    /// Le dossier n'existe sur le disque que sous un ancien nom : on le
-    /// renomme (sauvegarde réelle) ou on le compare tel quel (sinon).
-    fn adopt_legacy(&mut self, job: &Job) -> String {
-        let name = sanitize(&job.category);
-        let target = self.p.destination.join(&name);
-        if target.exists() {
-            return name;
-        }
-        let Some(old) = job
-            .legacy
-            .iter()
-            .map(|l| sanitize(l))
-            .find(|l| *l != name && self.p.destination.join(l).is_dir())
-        else {
-            return name;
-        };
-        match self.p.mode {
-            Mode::Backup => match fs::rename(self.p.destination.join(&old), &target) {
-                Ok(()) => {
-                    self.log(format!("  dossier renommé sur le disque : « {old} » en « {name} »"));
-                    name
-                }
-                Err(e) => {
-                    self.log(format!("  impossible de renommer {old} en {name} ({e}) : on continue dans {old}"));
-                    old
-                }
-            },
-            Mode::Simulate => {
-                self.log(format!("  serait renommé sur le disque : « {old} » en « {name} »"));
-                old
-            }
-            Mode::Analyze | Mode::Verify => old,
-        }
     }
 
     /// Contrôle d'un fichier : copie absente ou pas à jour (comptée « à
@@ -988,7 +948,7 @@ mod tests {
     use std::sync::Mutex;
 
     #[test]
-    fn sanitize_like_python() {
+    fn sanitize_for_exfat() {
         assert_eq!(sanitize("a:b?c"), "a_b_c");
         assert_eq!(sanitize("nom. "), "nom");
         assert_eq!(sanitize("..."), "_");
@@ -1003,7 +963,7 @@ mod tests {
     /// Lance une exécution ; renvoie le bilan et le dernier état du dossier.
     fn run_once(src: &Path, dst: &Path, mirror: bool, mode: Mode) -> (Stats, Phase, FolderReport) {
         let p = Params {
-            jobs: vec![Job { id: 7, category: "Documents".into(), src: src.to_path_buf(), legacy: Vec::new() }],
+            jobs: vec![Job { id: 7, category: "Documents".into(), src: src.to_path_buf() }],
             destination: dst.to_path_buf(),
             window: 2.0,
             strict_mirror: mirror,
@@ -1118,7 +1078,7 @@ mod tests {
         let mut last = None;
         let run_it = |mode: Mode, mirror: bool, s1: &mut Option<Stats>, last: &mut Option<(Phase, FolderReport)>| {
             let p = Params {
-                jobs: vec![Job { id: 1, category: "Documents".into(), src: src.join("./"), legacy: Vec::new() }],
+                jobs: vec![Job { id: 1, category: "Documents".into(), src: src.join("./") }],
                 destination: dst.clone(),
                 window: 2.0,
                 strict_mirror: mirror,
@@ -1154,7 +1114,7 @@ mod tests {
 
         // une source située dans un dossier de sauvegarde est refusée
         let p = Params {
-            jobs: vec![Job { id: 2, category: "X".into(), src: dst.join("Documents"), legacy: Vec::new() }],
+            jobs: vec![Job { id: 2, category: "X".into(), src: dst.join("Documents") }],
             destination: dst.clone(),
             window: 2.0,
             strict_mirror: false,
@@ -1175,7 +1135,7 @@ mod tests {
 
         // le dossier du logiciel lui-même peut être sauvegardé (sauf le dossier de sauvegarde)
         let p = Params {
-            jobs: vec![Job { id: 3, category: "Appli".into(), src: app.clone(), legacy: Vec::new() }],
+            jobs: vec![Job { id: 3, category: "Appli".into(), src: app.clone() }],
             destination: dst.clone(),
             window: 2.0,
             strict_mirror: false,
@@ -1196,65 +1156,6 @@ mod tests {
         fs::remove_dir_all(&base).unwrap();
     }
 
-    /// Une sauvegarde faite sous l'ancien nom anglais (« Downloads ») est
-    /// reprise sous le nom localisé, sans rien recopier.
-    #[test]
-    fn legacy_folder_is_renamed_not_recopied() {
-        let base = std::env::temp_dir().join(format!("sauvegarde-nom-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&base);
-        let src = base.join("Téléchargements");
-        let dst = base.join("dst");
-        fs::create_dir_all(&src).unwrap();
-        fs::write(src.join("f.txt"), "f").unwrap();
-        let go = |mode: Mode| {
-            let p = Params {
-                jobs: vec![Job {
-                    id: 1,
-                    category: "Téléchargements".into(),
-                    src: src.clone(),
-                    legacy: vec!["Downloads".into()],
-                }],
-                destination: dst.clone(),
-                window: 2.0,
-                strict_mirror: true,
-                mode,
-                log_file: None,
-                skip: Vec::new(),
-                forbidden: Vec::new(),
-                repair: None,
-            };
-            let out = Mutex::new((None, None));
-            run(p, Arc::new(AtomicBool::new(false)), |m| match m {
-                Msg::Done(s) => out.lock().unwrap().0 = Some(s),
-                Msg::Folder(_, _, r) => out.lock().unwrap().1 = Some(r),
-                _ => {}
-            });
-            let (s, r) = out.into_inner().unwrap();
-            (s.unwrap(), r.unwrap())
-        };
-        // ancienne sauvegarde, faite sous le nom anglais
-        fs::create_dir_all(dst.join("Downloads")).unwrap();
-        fs::copy(src.join("f.txt"), dst.join("Downloads/f.txt")).unwrap();
-        let t = fs::metadata(src.join("f.txt")).unwrap().modified().unwrap();
-        filetime::set_file_mtime(dst.join("Downloads/f.txt"), filetime::FileTime::from_system_time(t)).unwrap();
-
-        // vérification et simulation : à jour, rien n'est renommé
-        let (_, r) = go(Mode::Analyze);
-        assert_eq!((r.skipped, r.copied, r.orphans), (1, 0, 0));
-        let (s, _) = go(Mode::Simulate);
-        assert_eq!((s.copied, s.deleted), (0, 0));
-        assert!(dst.join("Downloads").is_dir() && !dst.join("Téléchargements").exists());
-        // sauvegarde : renommage, aucune copie
-        let (s, _) = go(Mode::Backup);
-        assert_eq!((s.copied, s.skipped, s.deleted), (0, 1, 0));
-        assert!(!dst.join("Downloads").exists());
-        assert!(dst.join("Téléchargements/f.txt").is_file());
-        // et ensuite, le nouveau nom est utilisé tel quel
-        let (s, _) = go(Mode::Backup);
-        assert_eq!((s.copied, s.skipped), (0, 1));
-        fs::remove_dir_all(&base).unwrap();
-    }
-
     /// Une copie abîmée sur le disque (même taille, même date) échappe à la
     /// sauvegarde ordinaire ; le contrôle du contenu la trouve, la réparation
     /// la recopie.
@@ -1271,7 +1172,7 @@ mod tests {
         fs::write(src.join("c.txt"), "gamma").unwrap();
         let go = |mode: Mode, repair: Option<HashMap<u64, HashSet<PathBuf>>>| {
             let p = Params {
-                jobs: vec![Job { id: 4, category: "Documents".into(), src: src.clone(), legacy: Vec::new() }],
+                jobs: vec![Job { id: 4, category: "Documents".into(), src: src.clone() }],
                 destination: dst.clone(),
                 window: 2.0,
                 strict_mirror: false,
@@ -1352,7 +1253,7 @@ mod tests {
         fs::write(src.join("a-petit.txt"), "première version").unwrap();
         let go = |mode: Mode| {
             let p = Params {
-                jobs: vec![Job { id: 1, category: "Documents".into(), src: src.clone(), legacy: Vec::new() }],
+                jobs: vec![Job { id: 1, category: "Documents".into(), src: src.clone() }],
                 destination: dst.clone(),
                 window: 2.0,
                 strict_mirror: false,
@@ -1392,7 +1293,7 @@ mod tests {
         }
         // l'analyse annonce ce qui manque
         let p = Params {
-            jobs: vec![Job { id: 1, category: "Documents".into(), src: src.clone(), legacy: Vec::new() }],
+            jobs: vec![Job { id: 1, category: "Documents".into(), src: src.clone() }],
             destination: dst.clone(),
             window: 2.0,
             strict_mirror: false,

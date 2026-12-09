@@ -32,9 +32,6 @@ disque. Rien n'est copié sans ce clic.
 | `build.sh`, `build-macos.sh` | compilation des exécutables, dans `dist/` |
 | `.github/workflows/build.yml` | compilation par GitHub Actions |
 
-Les réglages (`.backup_tool/config.json`) reprennent ceux de l'ancienne
-version (Python), qui a précédé celle-ci.
-
 ## Sur le disque
 
 ```
@@ -45,10 +42,6 @@ alice portable/            ← un dossier par compte et par ordinateur
 bob PC-SALON/
 .backup_tool/              ← caché : réglages, liste des dossiers, journaux/
 ```
-
-Les sauvegardes faites avec l'ancienne organisation
-(`Sauvegardes/<ordinateur>/<utilisateur>/`) sont déplacées automatiquement
-au premier lancement, par simple renommage.
 
 ## Compiler
 
