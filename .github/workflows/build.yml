@@ -58,8 +58,6 @@ jobs:
       contents: write
     steps:
       - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0 # message de l'étiquette
       - uses: actions/download-artifact@v4
         with:
           path: artefacts
@@ -67,6 +65,8 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          # checkout remplace l'étiquette par une étiquette sans message
+          git fetch --force origin "refs/tags/$GITHUB_REF_NAME:refs/tags/$GITHUB_REF_NAME"
           gh release create "$GITHUB_REF_NAME" \
             artefacts/sauvegarde-linux/sauvegarde-linux \
             artefacts/sauvegarde-windows/sauvegarde-windows.exe \
