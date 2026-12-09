@@ -8,9 +8,10 @@
 Ce programme se trouve sur le disque externe et s'ouvre depuis lui. La
 fenêtre montre les dossiers de l'ordinateur (Documents, Bureau, Images,
 Téléchargements, Musique, Vidéos…) et, pour chacun, s'il est à jour sur le
-disque. Un clic sur « Démarrer la sauvegarde » les copie ici, dans :
+disque. Un clic sur « Démarrer la sauvegarde » les copie ici, dans un
+dossier à votre nom et à celui de l'ordinateur, par exemple :
 
-    Sauvegardes/<nom-de-l-ordinateur>/<nom-d-utilisateur>/
+    alice portable/Documents/
 
 Seuls les fichiers nouveaux ou modifiés sont recopiés : après la première
 fois, les sauvegardes sont rapides. Rien n'est copié sans votre clic.
@@ -57,9 +58,10 @@ OPTIONS AVANCÉES
 
 OÙ SONT LES CHOSES
 ------------------
-• Sauvegardes/       vos copies, un dossier par ordinateur et par utilisateur
-• Sauvegardes/_journaux/   le détail de chaque sauvegarde
-• .backup_tool/      les réglages et la liste des dossiers (dossier caché)
+• « utilisateur ordinateur »   vos copies : un dossier par compte et par
+                               ordinateur (par exemple « alice portable »)
+• .backup_tool/                dossier caché : réglages, liste des dossiers,
+                               et dans journaux/ le détail de chaque sauvegarde
 
 
 À SAVOIR

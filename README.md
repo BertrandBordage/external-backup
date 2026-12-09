@@ -32,18 +32,23 @@ disque. Rien n'est copié sans ce clic.
 | `build.sh`, `build-macos.sh` | compilation des exécutables, dans `dist/` |
 | `.github/workflows/build.yml` | compilation par GitHub Actions |
 
-Réglages (`.backup_tool/config.json`) et rangement des sauvegardes sont
-compatibles avec l'ancienne version (Python), qui a précédé celle-ci.
+Les réglages (`.backup_tool/config.json`) reprennent ceux de l'ancienne
+version (Python), qui a précédé celle-ci.
 
 ## Sur le disque
 
 ```
-sauvegarde-linux          sauvegarde-windows.exe      sauvegarde-macos.app
-LISEZMOI.txt              Lancer-Linux.sh             Lancer-Windows.bat
-.backup_tool/             réglages, liste des dossiers
-Sauvegardes/<ordinateur>/<utilisateur>/<Dossier>/…
-Sauvegardes/_journaux/    un journal par sauvegarde
+sauvegarde-linux   sauvegarde-windows.exe   sauvegarde-macos.app
+LISEZMOI.txt       Lancer-Linux.sh          Lancer-Windows.bat
+alice portable/            ← un dossier par compte et par ordinateur
+    Documents/  Images/  Téléchargements/  …
+bob PC-SALON/
+.backup_tool/              ← caché : réglages, liste des dossiers, journaux/
 ```
+
+Les sauvegardes faites avec l'ancienne organisation
+(`Sauvegardes/<ordinateur>/<utilisateur>/`) sont déplacées automatiquement
+au premier lancement, par simple renommage.
 
 ## Compiler
 

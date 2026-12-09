@@ -128,7 +128,7 @@ fn status_view(row: &Row, strict_mirror: bool, checking: bool) -> StatusView {
             chip: "Ignoré".into(),
             tone: Tone::Bad,
             spinner: false,
-            detail: "Fait partie des sauvegardes".into(),
+            detail: "Dossier de sauvegarde".into(),
             bar: None,
         };
     }
@@ -381,6 +381,9 @@ struct App {
     dest: PathBuf,
     space: Option<Space>,
     last_backup: Option<String>,
+    /// dossiers de sauvegarde présents sur ce disque (un par ordinateur et
+    /// par compte), protégés contre les copies récursives
+    backup_folders: Vec<String>,
     /// santé du disque de sauvegarde (None : en cours d'évaluation)
     health: Option<health::Report>,
     /// santé des disques de l'ordinateur qui portent les dossiers
@@ -434,6 +437,7 @@ impl App {
             dest,
             space: disk_space(app_dir()),
             last_backup: None,
+            backup_folders: Vec::new(),
             health: None,
             sources_health: None,
             health_rx: None,
@@ -467,13 +471,24 @@ impl App {
     /// Dossiers jamais recopiés s'ils se trouvent dans un dossier à
     /// sauvegarder : celui du logiciel (racine du disque, avec sa
     /// configuration) et celui des sauvegardes.
+    /// Dossiers de sauvegarde de ce disque (de tous les ordinateurs).
+    fn backup_dirs(&self) -> Vec<PathBuf> {
+        let mut v: Vec<PathBuf> = self.backup_folders.iter().map(|n| app_dir().join(n)).collect();
+        if !v.contains(&self.dest) {
+            v.push(self.dest.clone());
+        }
+        v
+    }
+
     fn skip_dirs(&self) -> Vec<PathBuf> {
-        vec![app_dir().to_path_buf(), app_dir().join(BACKUP_DIRNAME), self.dest.clone()]
+        let mut v = vec![app_dir().to_path_buf()];
+        v.extend(self.backup_dirs());
+        v
     }
 
     /// Une source située là-dedans ne serait qu'une copie de sauvegardes.
     fn forbidden_dirs(&self) -> Vec<PathBuf> {
-        vec![app_dir().join(BACKUP_DIRNAME), self.dest.clone()]
+        self.backup_dirs()
     }
 
     /// Relation entre un dossier à sauvegarder et le disque de sauvegarde.
@@ -646,6 +661,11 @@ impl App {
         self.strict_mirror = cfg.get("strict_mirror").and_then(Value::as_bool).unwrap_or(false);
         self.window = cfg.get("window").and_then(|v| v.as_f64()).map_or(2, |w| w.clamp(0.0, 10.0) as u32);
         self.last_backup = cfg.get("last_backup").and_then(Value::as_str).map(str::to_string);
+        self.backup_folders = cfg
+            .get("backup_folders")
+            .and_then(Value::as_array)
+            .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
+            .unwrap_or_default();
         if let Some(v) = cfg.get("last_verify") {
             let n = |k: &str| v.get(k).and_then(Value::as_u64).unwrap_or(0);
             if let Some(when) = v.get("when").and_then(Value::as_str) {
@@ -687,6 +707,14 @@ impl App {
         cfg.insert("sources".into(), Value::Array(sources));
         cfg.insert("strict_mirror".into(), json!(self.strict_mirror));
         cfg.insert("window".into(), json!(self.window));
+        let mut folders = self.backup_folders.clone();
+        if self.dest.parent() == Some(app_dir())
+            && let Some(name) = self.dest.file_name().map(|n| n.to_string_lossy().into_owned())
+            && !folders.contains(&name)
+        {
+            folders.push(name);
+        }
+        cfg.insert("backup_folders".into(), json!(folders));
         if let Some(t) = &self.last_backup {
             cfg.insert("last_backup".into(), json!(t));
         }
@@ -762,7 +790,7 @@ impl App {
             (Mode::Verify, _) => "controle",
             _ => "sauvegarde",
         };
-        let log_file = app_dir().join(BACKUP_DIRNAME).join(LOGS_DIRNAME).join(format!("{prefix}-{ts}.log"));
+        let log_file = logs_dir().join(format!("{prefix}-{ts}.log"));
         self.log_file = Some(log_file.clone());
         // la vérification en cours s'efface devant le travail demandé
         if let Some(a) = self.analysis.take() {
@@ -1463,7 +1491,7 @@ impl App {
                 "\nLe dossier de {APP_NAME} se trouve dans ce dossier : il n'est pas recopié dans lui-même."
             )),
             Overlap::InsideBackup => {
-                tip.push_str("\nCe dossier fait partie des sauvegardes : il ne sera pas sauvegardé.")
+                tip.push_str("\nCe dossier est un dossier de sauvegarde : il ne sera pas sauvegardé.")
             }
             Overlap::None => {}
         }
@@ -2166,7 +2194,7 @@ impl App {
         }
         if !inside.is_empty() {
             let txt = format!(
-                "{} {} dans le dossier des sauvegardes : {} ignoré{}.",
+                "{} {} dans un dossier de sauvegarde : {} ignoré{}.",
                 inside.join(", "),
                 if inside.len() > 1 { "se trouvent" } else { "se trouve" },
                 if inside.len() > 1 { "ils seront" } else { "il sera" },
@@ -2424,6 +2452,19 @@ fn main() -> eframe::Result {
     if plugged && lock.is_none() {
         return Ok(()); // déjà ouvert : rien à faire
     }
+    ensure_config_dir();
+    // ancienne organisation (Sauvegardes/<machine>/<utilisateur>/) : seulement
+    // si aucune autre fenêtre n'utilise ce disque
+    if matches!(lock, Some(Some(_))) {
+        let moved = migrate_layout(app_dir());
+        if !moved.is_empty() {
+            let mut cfg = load_config();
+            let mut known: Vec<Value> = cfg.get("backup_folders").and_then(Value::as_array).cloned().unwrap_or_default();
+            known.extend(moved.into_iter().map(Value::from).filter(|v| !known.contains(v)).collect::<Vec<_>>());
+            cfg.insert("backup_folders".into(), Value::Array(known));
+            save_config(&cfg);
+        }
+    }
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title(APP_NAME)
@@ -2544,7 +2585,7 @@ mod tests {
         let src = base.join("Téléchargements");
         std::fs::create_dir_all(&src).unwrap();
         std::fs::write(src.join("a.txt"), "a").unwrap();
-        let dest = src.join("Disque/Sauvegardes/pc/moi");
+        let dest = src.join("Disque/moi pc");
 
         let mut app = App::empty(dest.clone());
         app.add_row("Downloads".into(), src.display().to_string(), true);
@@ -2562,7 +2603,7 @@ mod tests {
         h.get_by_label("Démarrer la sauvegarde").click();
         h.run_steps(6);
         assert!(h.query_by_label_contains("ne sera pas recopié dans lui-même").is_some());
-        assert!(h.query_by_label_contains("dans le dossier des sauvegardes").is_some());
+        assert!(h.query_by_label_contains("dans un dossier de sauvegarde").is_some());
         h.get_by_label("Annuler").click();
         h.run_steps(6);
 
@@ -2592,7 +2633,7 @@ mod tests {
         std::fs::create_dir_all(&src).unwrap();
         std::fs::write(src.join("a.jpg"), vec![1u8; 50_000]).unwrap();
         std::fs::write(src.join("b.jpg"), vec![2u8; 50_000]).unwrap();
-        let dest = base.join("Sauvegardes/pc/moi");
+        let dest = base.join("Disque/moi pc");
         let mut app = App::empty(dest.clone());
         app.add_row("Pictures".into(), src.display().to_string(), true);
         let mut h = harness(app);
@@ -2651,7 +2692,7 @@ mod tests {
         let src = base.join("Mes documents");
         std::fs::create_dir_all(src.join("sous")).unwrap();
         std::fs::write(src.join("sous/note.txt"), "bonjour").unwrap();
-        let dest = base.join("Sauvegardes/pc/moi");
+        let dest = base.join("Disque/moi pc");
 
         let mut app = App::empty(dest.clone());
         app.add_row("Documents".into(), src.display().to_string(), true);
@@ -2756,7 +2797,7 @@ mod tests {
         let base = out.join("donnees");
         let _ = std::fs::remove_dir_all(&base);
         let make = || {
-            let mut app = App::empty(PathBuf::from("/media/alice/DISQUE/Sauvegardes/portable/alice"));
+            let mut app = App::empty(PathBuf::from("/media/alice/DISQUE/alice portable"));
             for (c, n) in [("Documents", "Documents"), ("Desktop", "Bureau"), ("Pictures", "Images"),
                            ("Downloads", "Téléchargements"), ("Music", "Musique"), ("Videos", "Vidéos")] {
                 let d = base.join(n);

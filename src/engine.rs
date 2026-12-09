@@ -1105,7 +1105,7 @@ mod tests {
         let _ = fs::remove_dir_all(&base);
         let src = base.join("Téléchargements");
         let app = src.join("external-backup"); // dossier du logiciel
-        let dst = app.join("Sauvegardes/pc/moi");
+        let dst = app.join("moi pc"); // dossier de sauvegarde, à côté du logiciel
         fs::create_dir_all(&dst).unwrap();
         fs::write(src.join("a.txt"), "a").unwrap();
         fs::write(app.join("sauvegarde-linux"), "exe").unwrap();
@@ -1124,8 +1124,8 @@ mod tests {
                 strict_mirror: mirror,
                 mode,
                 log_file: None,
-                skip: vec![app.clone(), app.join("Sauvegardes")],
-                forbidden: vec![app.join("Sauvegardes")],
+                skip: vec![app.clone(), dst.clone()],
+                forbidden: vec![dst.clone()],
                 repair: None,
             };
             let st = Mutex::new(None);
@@ -1152,7 +1152,7 @@ mod tests {
         assert_eq!(s1.as_ref().unwrap().deleted, 1);
         assert!(!dst.join("Documents/external-backup/vieux").exists());
 
-        // une source située dans le dossier des sauvegardes est refusée
+        // une source située dans un dossier de sauvegarde est refusée
         let p = Params {
             jobs: vec![Job { id: 2, category: "X".into(), src: dst.join("Documents"), legacy: Vec::new() }],
             destination: dst.clone(),
@@ -1161,7 +1161,7 @@ mod tests {
             mode: Mode::Backup,
             log_file: None,
             skip: vec![app.clone()],
-            forbidden: vec![app.join("Sauvegardes")],
+            forbidden: vec![dst.clone()],
             repair: None,
         };
         let ph = Mutex::new(None);
@@ -1173,7 +1173,7 @@ mod tests {
         assert_eq!(ph.into_inner().unwrap(), Some(Phase::InsideBackup));
         assert!(!dst.join("X").exists());
 
-        // le dossier du logiciel lui-même peut être sauvegardé (sauf « Sauvegardes »)
+        // le dossier du logiciel lui-même peut être sauvegardé (sauf le dossier de sauvegarde)
         let p = Params {
             jobs: vec![Job { id: 3, category: "Appli".into(), src: app.clone(), legacy: Vec::new() }],
             destination: dst.clone(),
@@ -1181,8 +1181,8 @@ mod tests {
             strict_mirror: false,
             mode: Mode::Analyze,
             log_file: None,
-            skip: vec![app.clone(), app.join("Sauvegardes")],
-            forbidden: vec![app.join("Sauvegardes")],
+            skip: vec![app.clone(), dst.clone()],
+            forbidden: vec![dst.clone()],
             repair: None,
         };
         let rep = Mutex::new(None);
@@ -1345,7 +1345,7 @@ mod tests {
         let base = std::env::temp_dir().join(format!("sauvegarde-plein-{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
         let src = base.join("src");
-        let dst = vol.join("Sauvegardes");
+        let dst = vol.join("moi pc");
         let _ = fs::remove_dir_all(&dst);
         fs::create_dir_all(&src).unwrap();
         // une petite copie existante, puis bien plus que la place libre
