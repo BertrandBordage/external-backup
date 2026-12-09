@@ -104,11 +104,13 @@ pub fn setup(ctx: &egui::Context) {
         "noto-semibold".into(),
         Arc::new(FontData::from_static(include_bytes!("../assets/fonts/NotoSans-SemiBold.ttf"))),
     );
-    let fallback = fonts.families.get(&FontFamily::Proportional).cloned().unwrap_or_default();
-    let mut prop = vec!["noto".to_string()];
-    prop.extend(fallback.iter().cloned());
-    let mut bold = vec!["noto-semibold".to_string(), "noto".to_string()];
-    bold.extend(fallback);
+    // Pas de polices par défaut d'egui (1,4 Mo) : Noto Sans couvre le latin
+    // (accents décomposés compris, comme dans les noms de fichiers macOS),
+    // le grec, le cyrillique et le vietnamien. Le journal n'a pas besoin
+    // d'une police à chasse fixe.
+    let prop = vec!["noto".to_string()];
+    let bold = vec!["noto-semibold".to_string(), "noto".to_string()];
+    fonts.families.insert(FontFamily::Monospace, prop.clone());
     fonts.families.insert(FontFamily::Proportional, prop);
     fonts.families.insert(FontFamily::Name("semibold".into()), bold);
     ctx.set_fonts(fonts);

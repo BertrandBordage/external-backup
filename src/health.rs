@@ -97,7 +97,7 @@ fn write_probe(dir: &Path) -> std::io::Result<()> {
 #[allow(dead_code)]
 fn fmt_hours(h: u64) -> String {
     if h >= 24 * 365 {
-        format!("{} h d'utilisation (≈ {} ans)", crate::paths::fmt_int(h), h / (24 * 365))
+        format!("{} h d'utilisation (environ {} ans)", crate::paths::fmt_int(h), h / (24 * 365))
     } else {
         format!("{} h d'utilisation", crate::paths::fmt_int(h))
     }

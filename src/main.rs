@@ -2665,6 +2665,25 @@ mod tests {
         std::fs::remove_dir_all(&base).unwrap();
     }
 
+    /// Noms de dossiers et de fichiers d'autres langues : les polices
+    /// embarquées doivent les afficher (le harnais de test échoue sur un
+    /// caractère manquant).
+    #[test]
+    fn ui_shows_names_in_other_scripts() {
+        let mut app = App::empty(PathBuf::from("dest"));
+        for (name, path) in [
+            ("Документы", "/home/иван/Документы"),
+            ("Έγγραφα", "/home/ελένη/Έγγραφα"),
+            ("Tài liệu", "/home/nguyễn/Tài liệu"),
+            ("E\u{301}te\u{301}", "/Users/zoe\u{308}/E\u{301}te\u{301}"), // macOS : accents décomposés
+        ] {
+            app.add_row(name.into(), path.into(), true);
+        }
+        let mut h = harness(app);
+        wait_check(&mut h);
+        assert!(h.query_by_label("Sauvegarder Документы").is_some());
+    }
+
     #[test]
     fn ui_toggle_remove_and_nothing_checked() {
         let mut app = App::empty(PathBuf::from("dest"));
@@ -2915,7 +2934,7 @@ mod tests {
         a.health = Some(health::Report {
             level: health::Level::Warning,
             model: Some("WDC WD20EARX".into()),
-            details: vec!["38 °C".into(), "31 240 h d'utilisation (≈ 3 ans)".into(), "4 secteurs défectueux".into()],
+            details: vec!["38 °C".into(), "31 240 h d'utilisation (environ 3 ans)".into(), "4 secteurs défectueux".into()],
             problems: vec!["4 secteur(s) défectueux : surveillez ce disque, il peut se dégrader.".into()],
             note: None,
             disk: Some("ext".into()),

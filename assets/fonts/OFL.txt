@@ -1,4 +1,4 @@
-Noto Sans (sous-ensemble latin) — Copyright 2012 Google Inc. / The Noto Project Authors.
+Noto Sans (sous-ensemble : latin, grec, cyrillique, vietnamien) — Copyright 2012 Google Inc. / The Noto Project Authors.
 Licence : SIL Open Font License, Version 1.1
 
 License: OFL-1.1

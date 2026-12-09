@@ -7,7 +7,7 @@ edition = "2024"
 # empreintes de contenu (vérification des copies) : rapide, sans code C
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
 chrono = { version = "0.4.45", default-features = false, features = ["clock"] }
-eframe = { version = "0.38.0", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
+eframe = { version = "0.38.0", default-features = false, features = ["glow", "wayland", "x11"] }
 filetime = "0.2.30"
 gethostname = "1.1.0"
 rfd = { version = "0.18.0", default-features = false, features = ["xdg-portal"] }
@@ -25,10 +25,15 @@ objc2-foundation = { version = "0.3.2", default-features = false, features = ["s
 libc = "0.2.191"
 
 [profile.release]
-opt-level = "s"
+# optimisé pour la taille : l'essentiel du temps se passe à attendre le disque
+opt-level = "z"
 lto = true
 codegen-units = 1
 strip = true
+
+# empreintes des fichiers : pleine vitesse (elles bornent la durée des contrôles)
+[profile.release.package.xxhash-rust]
+opt-level = 3
 
 [dev-dependencies]
 egui_kittest = { version = "0.38.0", features = ["eframe", "snapshot", "wgpu"] }
