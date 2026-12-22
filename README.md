@@ -53,6 +53,7 @@ disque. Rien n'est copié sans ce clic.
 
 À savoir :
 
+- Ni le mode développeur ni le débogage USB ne sont nécessaires.
 - Rien n'est jamais écrit ni effacé sur le téléphone. Une photo effacée du
   téléphone reste sur le disque, même avec le miroir strict.
 - Les messages, les applications et leurs données ne sont pas accessibles par
