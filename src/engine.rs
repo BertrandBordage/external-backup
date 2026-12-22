@@ -16,8 +16,9 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
+use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -26,6 +27,7 @@ use unicode_normalization::UnicodeNormalization;
 
 use crate::checksum;
 use crate::paths::{APP_NAME, APP_VERSION, human_bytes, sanitize};
+use crate::phone::{self, Trouble};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Mode {
@@ -51,6 +53,8 @@ pub enum Phase {
     InsideBackup,
     /// annulé avant la fin
     Interrupted,
+    /// dossier d'un téléphone illisible pour l'instant
+    Phone(Trouble),
 }
 
 /// Compteurs d'un dossier (source + état de la copie sur le disque).
@@ -144,7 +148,10 @@ impl Stats {
 pub struct Job {
     pub id: u64,
     pub category: String,
+    /// dossier de l'ordinateur, ou adresse d'un dossier de téléphone
     pub src: PathBuf,
+    /// dossier des sauvegardes où le ranger (un par ordinateur ou téléphone)
+    pub dest: PathBuf,
 }
 
 pub struct Params {
@@ -294,10 +301,23 @@ pub fn within(inner: &Path, outer: &Path) -> bool {
 
 struct Entry {
     rel: PathBuf,
+    /// chemin complet, ou adresse sur le téléphone
     abs: PathBuf,
     size: u64,
-    mtime: SystemTime,
+    /// absente si le téléphone n'indique pas de date
+    mtime: Option<SystemTime>,
     atime: SystemTime,
+    /// fichier d'un téléphone : lu par l'intermédiaire de celui-ci
+    phone: Option<(Rc<phone::Phone>, phone::Handle)>,
+}
+
+impl Entry {
+    fn open(&self, cancel: &Arc<AtomicBool>) -> std::io::Result<Box<dyn Read>> {
+        Ok(match &self.phone {
+            Some((phone, handle)) => Box::new(phone.open(*handle, cancel)?),
+            None => Box::new(File::open(&self.abs)?),
+        })
+    }
 }
 
 struct Scanned {
@@ -370,6 +390,8 @@ struct Worker<F: Fn(Msg)> {
     cancel: Arc<AtomicBool>,
     send: F,
     log_fh: Option<File>,
+    /// téléphones ouverts, le cas échéant, jusqu'à la fin du travail
+    phones: Option<phone::Session>,
     /// arrêt forcé : disque de sauvegarde plein
     disk_full: bool,
 }
@@ -442,7 +464,7 @@ impl<F: Fn(Msg)> Worker<F> {
                     let atime = md.accessed().unwrap_or(mtime);
                     let rel = path.strip_prefix(root).unwrap_or(&path).to_path_buf();
                     total += md.len();
-                    files.push(Entry { rel, abs: path, size: md.len(), mtime, atime });
+                    files.push(Entry { rel, abs: path, size: md.len(), mtime: Some(mtime), atime, phone: None });
                 }
             }
             if last.elapsed() > TICK {
@@ -462,26 +484,31 @@ impl<F: Fn(Msg)> Worker<F> {
         if md.len() != e.size {
             return true;
         }
-        match md.modified() {
-            Ok(t) => (secs(t) - secs(e.mtime)).abs() > self.p.window,
-            Err(_) => true,
+        match (md.modified(), e.mtime) {
+            (Ok(t), Some(m)) if e.phone.is_some() => !phone::same_date(secs(t), secs(m), self.p.window),
+            (Ok(t), Some(m)) => (secs(t) - secs(m)).abs() > self.p.window,
+            // sans date, la taille seule fait foi
+            (Ok(_), None) => false,
+            (Err(_), _) => true,
         }
     }
 
     /// Copie le contenu dans `out` puis reporte les dates de la source. Les
     /// droits Unix ne sont pas recopiés : exFAT ne les gère pas, et tenter de
     /// le faire y provoque des erreurs.
-    fn copy_file(e: &Entry, out: &Path) -> std::io::Result<checksum::Digest> {
+    fn copy_file(&self, e: &Entry, out: &Path) -> std::io::Result<checksum::Digest> {
         let digest = {
-            let mut src = File::open(&e.abs)?;
+            let mut src = e.open(&self.cancel)?;
             let mut f = File::create(out)?;
             checksum::copy_hashing(&mut src, &mut f)?
         };
-        filetime::set_file_times(
-            out,
-            filetime::FileTime::from_system_time(e.atime),
-            filetime::FileTime::from_system_time(e.mtime),
-        )?;
+        if let Some(mtime) = e.mtime {
+            filetime::set_file_times(
+                out,
+                filetime::FileTime::from_system_time(e.atime),
+                filetime::FileTime::from_system_time(mtime),
+            )?;
+        }
         Ok(digest)
     }
 
@@ -491,7 +518,7 @@ impl<F: Fn(Msg)> Worker<F> {
     /// disque est plein ou défaillant, l'ancienne copie reste intacte.
     /// Une copie fausse est refaite une fois ; si elle l'est encore, elle est
     /// abandonnée (supprimée).
-    fn copy_verified(e: &Entry, dst: &Path, stats: &mut Stats) -> std::io::Result<bool> {
+    fn copy_verified(&self, e: &Entry, dst: &Path, stats: &mut Stats) -> std::io::Result<bool> {
         if let Some(parent) = dst.parent() {
             fs::create_dir_all(parent)?;
         }
@@ -506,7 +533,7 @@ impl<F: Fn(Msg)> Worker<F> {
         }
         let tmp = temp_name(dst);
         let work = tmp.as_deref().unwrap_or(dst);
-        let res = Self::write_checked(e, work, stats);
+        let res = self.write_checked(e, work, stats);
         match (&res, &tmp) {
             (Ok(_), Some(t)) => {
                 if let Err(err) = fs::rename(t, dst) {
@@ -522,10 +549,10 @@ impl<F: Fn(Msg)> Worker<F> {
         res
     }
 
-    fn write_checked(e: &Entry, out: &Path, stats: &mut Stats) -> std::io::Result<bool> {
+    fn write_checked(&self, e: &Entry, out: &Path, stats: &mut Stats) -> std::io::Result<bool> {
         let mut retried = false;
         for _ in 0..2 {
-            let want = Self::copy_file(e, out)?;
+            let want = self.copy_file(e, out)?;
             match checksum::hash_from_disk(out) {
                 Ok(got) if got == want => return Ok(retried),
                 Ok(_) => retried = true,
@@ -540,8 +567,85 @@ impl<F: Fn(Msg)> Worker<F> {
         ))
     }
 
+    /// Recense un dossier de téléphone (ou signale ce qui empêche de le lire).
+    fn scan_phone(&mut self, job: Job, at: phone::Location, stats: &mut Stats) -> Option<Scanned> {
+        (self.send)(Msg::Folder(job.id, Phase::Scanning, FolderReport::default()));
+        if !self.quiet() {
+            (self.send)(Msg::Current(format!("Lecture du téléphone… {}", job.category)));
+        }
+        if self.phones.is_none() {
+            self.phones = phone::Session::start(&self.cancel);
+        }
+        let Some(session) = &self.phones else {
+            (self.send)(Msg::Folder(job.id, Phase::Interrupted, FolderReport::default()));
+            return None;
+        };
+        let found = session.phone(&at.serial).and_then(|p| {
+            let tree = p.tree(&at, &self.cancel, |files, bytes| {
+                let rep = FolderReport { files: files as u64, bytes, ..Default::default() };
+                (self.send)(Msg::Folder(job.id, Phase::Scanning, rep));
+            })?;
+            Ok((p, tree))
+        });
+        let (phone, tree) = match found {
+            Ok(f) => f,
+            Err(_) if self.cancelled() => {
+                (self.send)(Msg::Folder(job.id, Phase::Interrupted, FolderReport::default()));
+                return None;
+            }
+            Err(t) => {
+                self.phone_trouble(&at, &job.category, t, stats);
+                (self.send)(Msg::Folder(job.id, Phase::Phone(t), FolderReport::default()));
+                return None;
+            }
+        };
+        let now = SystemTime::now();
+        let files: Vec<Entry> = tree
+            .files
+            .into_iter()
+            .map(|f| Entry {
+                abs: phone::file_address(&job.src, &f.rel),
+                rel: f.rel,
+                size: f.size,
+                mtime: f.modified,
+                atime: f.modified.unwrap_or(now),
+                phone: Some((phone.clone(), f.handle)),
+            })
+            .collect();
+        let bytes = files.iter().map(|e| e.size).sum();
+        let report = FolderReport {
+            files: files.len() as u64,
+            bytes,
+            unreadable: tree.unreadable.len() as u64,
+            ..Default::default()
+        };
+        self.log(format!("  {} ({}) : {} fichiers, {}", job.category, phone.name, files.len(), human_bytes(bytes as f64)));
+        for d in &tree.unreadable {
+            self.log(format!("    (illisible sur le téléphone, ignoré) {}", d.display()));
+        }
+        Some(Scanned { dest_name: sanitize(&job.category), job, files, unreadable: tree.unreadable, report })
+    }
+
+    /// Note un téléphone illisible : une seule fois par téléphone, et comme
+    /// une erreur (ses fichiers n'ont pas été sauvegardés).
+    fn phone_trouble(&mut self, at: &phone::Location, category: &str, t: Trouble, stats: &mut Stats) {
+        if t == Trouble::Lost
+            && let Some(s) = &self.phones
+        {
+            s.mark_lost(&at.serial);
+        }
+        self.log(format!("  (ignoré) {category} : {t}"));
+        let msg = if t == Trouble::Gone { format!("{category} : {t}") } else { format!("Téléphone non sauvegardé. {t}") };
+        if !self.quiet() && !stats.error_list.contains(&msg) {
+            stats.error(msg);
+        }
+    }
+
     /// Recense un dossier (ou le signale absent).
-    fn scan_job(&mut self, job: Job) -> Option<Scanned> {
+    fn scan_job(&mut self, job: Job, stats: &mut Stats) -> Option<Scanned> {
+        if let Some(at) = phone::Location::parse(&job.src.to_string_lossy()) {
+            return self.scan_phone(job, at, stats);
+        }
         if !job.src.is_dir() {
             self.log(format!("  (ignoré, introuvable) {}", job.src.display()));
             (self.send)(Msg::Folder(job.id, Phase::Missing, FolderReport::default()));
@@ -595,15 +699,33 @@ impl<F: Fn(Msg)> Worker<F> {
 
     /// Contrôle d'un fichier : copie absente ou pas à jour (comptée « à
     /// copier »), identique, différente ou illisible.
-    fn verify_one(&mut self, id: u64, e: &Entry, dst: &Path, rep: &mut FolderReport, stats: &mut Stats) {
+    /// Renvoie le problème si le téléphone ne répond plus.
+    fn verify_one(
+        &mut self,
+        id: u64,
+        e: &Entry,
+        dst: &Path,
+        rep: &mut FolderReport,
+        stats: &mut Stats,
+    ) -> Option<Trouble> {
         if self.needs_copy(e, dst) {
             rep.copied += 1;
             rep.copied_bytes += e.size;
             stats.copied += 1;
             stats.bytes_copied += e.size;
-            return;
+            return None;
         }
-        let ours = checksum::hash_file(&e.abs);
+        let ours = e.open(&self.cancel).and_then(|mut f| checksum::hash_original(&mut f));
+        if e.phone.is_some()
+            && let Err(err) = &ours
+        {
+            if self.cancelled() {
+                return None;
+            }
+            if let Some(t) = phone::trouble_of(err) {
+                return Some(t);
+            }
+        }
         let theirs = checksum::hash_from_disk(dst);
         match (ours, theirs) {
             (Ok(a), Ok(b)) if a == b => {
@@ -613,7 +735,7 @@ impl<F: Fn(Msg)> Worker<F> {
             }
             (Ok(_), Ok(_)) => {
                 rep.mismatched += 1;
-                let diff = checksum::compare(&e.abs, dst).ok();
+                let diff = e.open(&self.cancel).and_then(|f| checksum::compare(f, dst)).ok();
                 let how = match diff {
                     Some((first, n)) => format!(" ({n} octet(s) différent(s), le premier à la position {first})"),
                     None => String::new(),
@@ -643,9 +765,11 @@ impl<F: Fn(Msg)> Worker<F> {
             }
             (Err(err), _) => {
                 rep.errors += 1;
-                stats.error(format!("illisible sur l'ordinateur : {} ({err})", e.abs.display()));
+                let place = if e.phone.is_some() { "le téléphone" } else { "l'ordinateur" };
+                stats.error(format!("illisible sur {place} : {} ({err})", e.abs.display()));
             }
         }
+        None
     }
 
     /// Compare (et copie, en mode Backup) les fichiers d'un dossier, puis
@@ -653,6 +777,9 @@ impl<F: Fn(Msg)> Worker<F> {
     fn process(&mut self, s: &mut Scanned, global: &mut (u64, u64, u64, u64), stats: &mut Stats) {
         let id = s.job.id;
         let category = s.dest_name.clone();
+        let dest = s.job.dest.clone();
+        let phone_at = phone::Location::parse(&s.job.src.to_string_lossy());
+        let mut lost: Option<Trouble> = None;
         let rep = &mut s.report;
         (self.send)(Msg::Folder(id, Phase::Working, *rep));
         let mut last = Instant::now() - TICK;
@@ -663,12 +790,19 @@ impl<F: Fn(Msg)> Worker<F> {
         // avant la copie, pour libérer d'abord la place qu'ils occupent.
         if repair.is_none() {
             let expected: HashSet<String> =
-                s.files.iter().map(|e| key(&dest_for(&self.p.destination, &category, &e.rel))).collect();
-            let dest_cat = self.p.destination.join(sanitize(&category));
+                s.files.iter().map(|e| key(&dest_for(&dest, &category, &e.rel))).collect();
+            let dest_cat = dest.join(sanitize(&category));
             let protected: Vec<String> =
-                s.unreadable.iter().map(|d| key(&dest_for(&self.p.destination, &category, d))).collect();
-            let delete = self.p.strict_mirror && matches!(self.p.mode, Mode::Backup | Mode::Simulate);
-            (rep.orphans, rep.orphan_bytes) = self.orphans(&dest_cat, &expected, &protected, delete, stats);
+                s.unreadable.iter().map(|d| key(&dest_for(&dest, &category, d))).collect();
+            // Jamais pour un téléphone : on y efface souvent des photos pour
+            // faire de la place, justement parce qu'elles sont sauvegardées.
+            let delete = self.p.strict_mirror
+                && phone_at.is_none()
+                && matches!(self.p.mode, Mode::Backup | Mode::Simulate);
+            let extra = self.orphans(&dest_cat, &expected, &protected, delete, stats);
+            if phone_at.is_none() {
+                (rep.orphans, rep.orphan_bytes) = extra;
+            }
         }
 
         for e in &s.files {
@@ -678,12 +812,15 @@ impl<F: Fn(Msg)> Worker<F> {
             if repair.as_ref().is_some_and(|set| !set.contains(&e.rel)) {
                 continue;
             }
-            let dst = dest_for(&self.p.destination, &category, &e.rel);
+            let dst = dest_for(&dest, &category, &e.rel);
             if self.p.mode == Mode::Verify {
-                self.verify_one(id, e, &dst, rep, stats);
+                lost = self.verify_one(id, e, &dst, rep, stats);
+                if lost.is_some() {
+                    break;
+                }
             } else if repair.is_some() || self.needs_copy(e, &dst) {
                 let old = fs::metadata(&dst).map_or(0, |m| m.len());
-                let res = if self.dry() { Ok(false) } else { Self::copy_verified(e, &dst, stats) };
+                let res = if self.dry() { Ok(false) } else { self.copy_verified(e, &dst, stats) };
                 match res {
                     Ok(retried) => {
                         if retried {
@@ -694,6 +831,12 @@ impl<F: Fn(Msg)> Worker<F> {
                         rep.replaced_bytes += old;
                         stats.copied += 1;
                         stats.bytes_copied += e.size;
+                    }
+                    // lecture interrompue par l'annulation : pas une erreur
+                    Err(_) if e.phone.is_some() && self.cancelled() => break,
+                    Err(err) if phone::trouble_of(&err).is_some() => {
+                        lost = phone::trouble_of(&err);
+                        break;
                     }
                     Err(err) if is_disk_full(&err) => {
                         // inutile d'essayer les fichiers suivants : on s'arrête
@@ -740,7 +883,16 @@ impl<F: Fn(Msg)> Worker<F> {
             }
         }
 
-        let phase = if self.cancelled() { Phase::Interrupted } else { Phase::Done };
+        // inutile d'essayer les fichiers suivants d'un téléphone débranché
+        let phase = match (lost, &phone_at) {
+            (Some(t), Some(at)) => {
+                rep.errors += 1;
+                self.phone_trouble(at, &category, t, stats);
+                Phase::Phone(t)
+            }
+            _ if self.cancelled() => Phase::Interrupted,
+            _ => Phase::Done,
+        };
         (self.send)(Msg::Folder(id, phase, *rep));
     }
 
@@ -769,7 +921,9 @@ impl<F: Fn(Msg)> Worker<F> {
             self.log(format!(">>> RÉPARATION : {n} fichiers à recopier."));
         }
 
-        let jobs = std::mem::take(&mut self.p.jobs);
+        let mut jobs = std::mem::take(&mut self.p.jobs);
+        // les téléphones, plus lents à recenser, après l'ordinateur
+        jobs.sort_by_key(|j| phone::is_phone_path(&j.src.to_string_lossy()));
         if self.p.mode == Mode::Analyze {
             // Vérification : un dossier après l'autre, pour que les premiers
             // résultats s'affichent vite.
@@ -778,7 +932,7 @@ impl<F: Fn(Msg)> Worker<F> {
                     (self.send)(Msg::Folder(job.id, Phase::Interrupted, FolderReport::default()));
                     continue;
                 }
-                if let Some(mut s) = self.scan_job(job) {
+                if let Some(mut s) = self.scan_job(job, &mut stats) {
                     let mut g = (0, s.report.bytes, 0, s.report.files);
                     self.process(&mut s, &mut g, &mut stats);
                 }
@@ -792,7 +946,7 @@ impl<F: Fn(Msg)> Worker<F> {
                     (self.send)(Msg::Folder(job.id, Phase::Interrupted, FolderReport::default()));
                     continue;
                 }
-                if let Some(s) = self.scan_job(job) {
+                if let Some(s) = self.scan_job(job, &mut stats) {
                     (self.send)(Msg::Folder(s.job.id, Phase::Queued, s.report));
                     scanned.push(s);
                 }
@@ -824,6 +978,8 @@ impl<F: Fn(Msg)> Worker<F> {
             (self.send)(Msg::Progress(g.0, g.1, g.2, g.3));
         }
 
+        // téléphones rendus au gestionnaire de fichiers
+        self.phones = None;
         stats.elapsed = t0.elapsed().as_secs_f64();
         stats.cancelled = self.cancel.load(Ordering::Relaxed);
         if stats.cancelled {
@@ -939,7 +1095,7 @@ impl<F: Fn(Msg)> Worker<F> {
 
 /// Lance le travail ; `send` reçoit les messages destinés à l'interface.
 pub fn run(p: Params, cancel: Arc<AtomicBool>, send: impl Fn(Msg)) {
-    Worker { p, cancel, send, log_fh: None, disk_full: false }.run();
+    Worker { p, cancel, send, log_fh: None, phones: None, disk_full: false }.run();
 }
 
 #[cfg(test)]
@@ -963,7 +1119,7 @@ mod tests {
     /// Lance une exécution ; renvoie le bilan et le dernier état du dossier.
     fn run_once(src: &Path, dst: &Path, mirror: bool, mode: Mode) -> (Stats, Phase, FolderReport) {
         let p = Params {
-            jobs: vec![Job { id: 7, category: "Documents".into(), src: src.to_path_buf() }],
+            jobs: vec![Job { id: 7, category: "Documents".into(), src: src.to_path_buf(), dest: dst.to_path_buf() }],
             destination: dst.to_path_buf(),
             window: 2.0,
             strict_mirror: mirror,
@@ -1078,7 +1234,7 @@ mod tests {
         let mut last = None;
         let run_it = |mode: Mode, mirror: bool, s1: &mut Option<Stats>, last: &mut Option<(Phase, FolderReport)>| {
             let p = Params {
-                jobs: vec![Job { id: 1, category: "Documents".into(), src: src.join("./") }],
+                jobs: vec![Job { id: 1, category: "Documents".into(), src: src.join("./"), dest: dst.clone() }],
                 destination: dst.clone(),
                 window: 2.0,
                 strict_mirror: mirror,
@@ -1114,7 +1270,7 @@ mod tests {
 
         // une source située dans un dossier de sauvegarde est refusée
         let p = Params {
-            jobs: vec![Job { id: 2, category: "X".into(), src: dst.join("Documents") }],
+            jobs: vec![Job { id: 2, category: "X".into(), src: dst.join("Documents"), dest: dst.clone() }],
             destination: dst.clone(),
             window: 2.0,
             strict_mirror: false,
@@ -1135,7 +1291,7 @@ mod tests {
 
         // le dossier du logiciel lui-même peut être sauvegardé (sauf le dossier de sauvegarde)
         let p = Params {
-            jobs: vec![Job { id: 3, category: "Appli".into(), src: app.clone() }],
+            jobs: vec![Job { id: 3, category: "Appli".into(), src: app.clone(), dest: dst.clone() }],
             destination: dst.clone(),
             window: 2.0,
             strict_mirror: false,
@@ -1172,7 +1328,7 @@ mod tests {
         fs::write(src.join("c.txt"), "gamma").unwrap();
         let go = |mode: Mode, repair: Option<HashMap<u64, HashSet<PathBuf>>>| {
             let p = Params {
-                jobs: vec![Job { id: 4, category: "Documents".into(), src: src.clone() }],
+                jobs: vec![Job { id: 4, category: "Documents".into(), src: src.clone(), dest: dst.clone() }],
                 destination: dst.clone(),
                 window: 2.0,
                 strict_mirror: false,
@@ -1253,7 +1409,7 @@ mod tests {
         fs::write(src.join("a-petit.txt"), "première version").unwrap();
         let go = |mode: Mode| {
             let p = Params {
-                jobs: vec![Job { id: 1, category: "Documents".into(), src: src.clone() }],
+                jobs: vec![Job { id: 1, category: "Documents".into(), src: src.clone(), dest: dst.clone() }],
                 destination: dst.clone(),
                 window: 2.0,
                 strict_mirror: false,
@@ -1293,7 +1449,7 @@ mod tests {
         }
         // l'analyse annonce ce qui manque
         let p = Params {
-            jobs: vec![Job { id: 1, category: "Documents".into(), src: src.clone() }],
+            jobs: vec![Job { id: 1, category: "Documents".into(), src: src.clone(), dest: dst.clone() }],
             destination: dst.clone(),
             window: 2.0,
             strict_mirror: false,
@@ -1314,5 +1470,187 @@ mod tests {
         assert!(r.copied_bytes > crate::paths::disk_space(&vol).unwrap().free);
         fs::remove_dir_all(&dst).unwrap();
         fs::remove_dir_all(&base).unwrap();
+    }
+
+    /// Câble débranché en pleine sauvegarde : une seule erreur, les copies
+    /// déjà faites restent, et la sauvegarde reprend où elle s'était arrêtée.
+    /// Le miroir strict ne supprime jamais les copies d'un téléphone.
+    #[test]
+    fn phone_unplugged_midway_then_resumed() {
+        let base = std::env::temp_dir().join(format!("sauvegarde-tel-coupe-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let (tel, dst) = (base.join("telephone"), base.join("disque/Acme"));
+        fs::create_dir_all(tel.join("DCIM")).unwrap();
+        fs::create_dir_all(tel.join("Download")).unwrap();
+        for i in 0..5 {
+            fs::write(tel.join(format!("DCIM/{i}.jpg")), vec![i as u8; 20_000]).unwrap();
+        }
+        fs::write(tel.join("Download/a.pdf"), "a").unwrap();
+        // copie d'une photo effacée du téléphone depuis
+        fs::create_dir_all(dst.join("DCIM")).unwrap();
+        fs::write(dst.join("DCIM/ancienne.jpg"), "souvenir").unwrap();
+
+        let go = |serial: &str| {
+            let job = |id, folder: &str| Job {
+                id,
+                category: folder.into(),
+                src: format!("mtp://{serial}/Stockage interne/{folder}").into(),
+                dest: dst.clone(),
+            };
+            let p = Params {
+                jobs: vec![job(1, "DCIM"), job(2, "Download")],
+                destination: base.join("disque/moi pc"),
+                window: 2.0,
+                strict_mirror: true,
+                mode: Mode::Backup,
+                log_file: None,
+                skip: Vec::new(),
+                forbidden: Vec::new(),
+                repair: None,
+            };
+            let out = Mutex::new((Vec::<(u64, Phase, FolderReport)>::new(), None::<Stats>));
+            run(p, Arc::new(AtomicBool::new(false)), |m| match m {
+                Msg::Folder(id, ph, rep) => out.lock().unwrap().0.push((id, ph, rep)),
+                Msg::Done(s) => out.lock().unwrap().1 = Some(s),
+                _ => {}
+            });
+            let (msgs, stats) = out.into_inner().unwrap();
+            let last = |id| msgs.iter().rev().find(|m| m.0 == id).map(|m| (m.1, m.2)).unwrap();
+            (last(1), last(2), stats.unwrap())
+        };
+
+        let unplug = phone::tests::simulate("sim-coupe", &tel);
+        phone::tests::cut_after("sim-coupe", 2);
+        let (dcim, download, stats) = go("sim-coupe");
+        assert_eq!(dcim.0, Phase::Phone(Trouble::Lost));
+        assert_eq!((stats.copied, stats.errors), (2, 1), "{:?}", stats.error_list);
+        assert_eq!(dcim.1.copied, 2);
+        assert_eq!(download.0, Phase::Phone(Trouble::Lost), "inutile d'insister sur le dossier suivant");
+        let names = |d: &str| {
+            let mut v: Vec<String> =
+                fs::read_dir(dst.join(d)).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+            v.sort();
+            v
+        };
+        assert_eq!(names("DCIM").len(), 3, "pas de reste provisoire : {:?}", names("DCIM"));
+        unplug();
+        assert_eq!(go("sim-coupe").2.errors, 1, "débranché : signalé une seule fois");
+
+        // rebranché (autre identité : le « câble » de la première est coupé)
+        let unplug = phone::tests::simulate("sim-repris", &tel);
+        let (dcim, download, stats) = go("sim-repris");
+        assert_eq!((dcim.0, download.0), (Phase::Done, Phase::Done));
+        assert_eq!((stats.copied, stats.skipped, stats.errors, stats.deleted), (4, 2, 0, 0));
+        assert_eq!(dcim.1.orphans, 0);
+        assert_eq!(names("DCIM"), ["0.jpg", "1.jpg", "2.jpg", "3.jpg", "4.jpg", "ancienne.jpg"]);
+        assert_eq!(fs::read(dst.join("DCIM/3.jpg")).unwrap(), vec![3u8; 20_000]);
+        assert_eq!(fs::read_to_string(dst.join("DCIM/ancienne.jpg")).unwrap(), "souvenir");
+        assert_eq!(go("sim-repris").2.copied, 0);
+        unplug();
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    /// Sur un vrai téléphone branché : liste, copie du plus petit dossier,
+    /// reprise sans rien recopier, annulation au milieu d'une vidéo.
+    /// PHONE_SERIAL=… cargo test real_phone -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn real_phone() {
+        let serial = std::env::var("PHONE_SERIAL").expect("PHONE_SERIAL");
+        let base = std::env::temp_dir().join(format!("sauvegarde-vrai-tel-{}", std::process::id()));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let t = Instant::now();
+        let session = phone::Session::start(&cancel).unwrap();
+        let found = session.discover().map_err(|t| t.advice()).unwrap();
+        let found = found.into_iter().find(|f| f.serial == serial).unwrap();
+        println!("{} : {} dossiers proposés en {:.1?}", found.name, found.choices.len(), t.elapsed());
+
+        // recensement de tous les dossiers (sans afficher de noms de fichiers)
+        let tel = session.phone(&serial).unwrap();
+        let mut trees = Vec::new();
+        for c in &found.choices {
+            let t = Instant::now();
+            let tree = tel.tree(&c.location, &cancel, |_, _| {}).unwrap();
+            let bytes: u64 = tree.files.iter().map(|f| f.size).sum();
+            println!(
+                "  {} : {} fichiers, {}, {} sans date, {} illisibles, en {:.1?}",
+                c.label,
+                tree.files.len(),
+                human_bytes(bytes as f64),
+                tree.files.iter().filter(|f| f.modified.is_none()).count(),
+                tree.unreadable.len(),
+                t.elapsed()
+            );
+            trees.push((bytes, c.clone(), tree));
+        }
+
+        // annulation au milieu du plus gros fichier : rapide, et le téléphone
+        // répond encore ensuite
+        let big = trees.iter().flat_map(|(_, _, t)| &t.files).max_by_key(|f| f.size).unwrap();
+        let mut r = tel.open(big.handle, &cancel).unwrap();
+        let mut buf = vec![0u8; 1 << 20];
+        let (t, mut got) = (Instant::now(), 0);
+        while got < (100 << 20).min(big.size / 2) {
+            got += r.read(&mut buf).unwrap() as u64;
+        }
+        println!("  débit : {}/s", human_bytes(got as f64 / t.elapsed().as_secs_f64()));
+        cancel.store(true, Ordering::Relaxed);
+        let t = Instant::now();
+        while r.read(&mut buf).is_ok() {}
+        println!("  lecture de {} annulée en {:.1?}", human_bytes(big.size as f64), t.elapsed());
+        drop(r);
+        cancel.store(false, Ordering::Relaxed);
+
+        // copie du plus petit dossier d'au moins 10 fichiers, puis seconde passe
+        let (bytes, c, tree) = trees.iter().filter(|(_, _, t)| t.files.len() >= 10).min_by_key(|(b, _, _)| *b).unwrap();
+        assert!(*bytes < 500 << 20, "trop gros pour un essai");
+        let (job, n) = ((c.location.to_path(), c.label.clone()), tree.files.len() as u64);
+        drop((tel, session));
+        let go = |mode| {
+            let p = Params {
+                jobs: vec![Job { id: 1, category: job.1.clone(), src: job.0.clone().into(), dest: base.join("tel") }],
+                destination: base.join("pc"),
+                window: 2.0,
+                strict_mirror: false,
+                mode,
+                log_file: None,
+                skip: Vec::new(),
+                forbidden: Vec::new(),
+                repair: None,
+            };
+            let out = Mutex::new(None);
+            run(p, cancel.clone(), |m| {
+                if let Msg::Done(s) = m {
+                    *out.lock().unwrap() = Some(s);
+                }
+            });
+            out.into_inner().unwrap().unwrap()
+        };
+        let first = go(Mode::Backup);
+        println!("  copie de « {} » : {} copiés, {} erreurs, en {:.1} s", job.1, first.copied, first.errors, first.elapsed);
+        let again = go(Mode::Backup);
+        println!("  seconde passe : {} copiés, {} à jour", again.copied, again.skipped);
+        let check = go(Mode::Verify);
+        println!("  contrôle : {} identiques, {} différents", check.skipped, check.mismatched.len());
+        let _ = fs::remove_dir_all(&base);
+        // fenêtre fermée pendant la longue liste des photos : le téléphone est
+        // rendu, et répond encore
+        let dcim = found.choices.iter().find(|c| c.label == "DCIM").unwrap().location.clone();
+        let (c2, s2) = (cancel.clone(), serial.clone());
+        let work = std::thread::spawn(move || {
+            let s = phone::Session::start(&c2).unwrap();
+            let _ = s.phone(&s2).unwrap().tree(&dcim, &c2, |_, _| {});
+        });
+        std::thread::sleep(Duration::from_secs(2));
+        cancel.store(true, Ordering::Relaxed);
+        let t = Instant::now();
+        phone::finish(Duration::from_secs(40));
+        println!("  liste des photos abandonnée : téléphone rendu en {:.1?}", t.elapsed());
+        work.join().unwrap();
+        cancel.store(false, Ordering::Relaxed);
+        assert_eq!(go(Mode::Analyze).copied, n, "le téléphone répond encore");
+        assert_eq!((first.copied, first.errors), (n, 0), "{:?}", first.error_list);
+        assert_eq!((again.copied, again.skipped), (0, n));
+        assert_eq!((check.skipped, check.mismatched.len()), (n, 0));
     }
 }

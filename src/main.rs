@@ -15,6 +15,7 @@ mod health;
 mod desktop;
 mod engine;
 mod paths;
+mod phone;
 mod theme;
 
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -44,6 +45,38 @@ struct Row {
     path: String,
     enabled: bool,
     status: FolderStatus,
+}
+
+impl Row {
+    /// Dossier d'un téléphone (et non de cet ordinateur).
+    fn phone(&self) -> Option<phone::Location> {
+        phone::Location::parse(&self.path)
+    }
+}
+
+/// Téléphone déjà ajouté à la liste, et son dossier de sauvegarde.
+#[derive(Clone, Debug, PartialEq)]
+struct KnownPhone {
+    serial: String,
+    name: String,
+    /// nom du dossier, à la racine du disque
+    folder: String,
+}
+
+/// Recherche d'un téléphone à ajouter, tant que la boîte est ouverte.
+struct PhoneSearch {
+    rx: Receiver<Result<Vec<phone::Found>, phone::Trouble>>,
+    cancel: Arc<AtomicBool>,
+    /// dernier résultat ; `None` tant que rien n'est revenu
+    state: Option<Result<Vec<phone::Found>, phone::Trouble>>,
+    /// adresses des dossiers cochés
+    chosen: HashSet<String>,
+}
+
+impl Drop for PhoneSearch {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
 }
 
 /// Bilan mémorisé de la dernière sauvegarde réussie d'un dossier.
@@ -111,7 +144,27 @@ fn status_view(row: &Row, strict_mirror: bool, checking: bool) -> StatusView {
         None => format!("{} · {}", plural(s.files, "fichier", "fichiers"), human_bytes(s.bytes as f64)),
     };
 
-    if st.phase == Some(Phase::Missing) || (st.phase.is_none() && !Path::new(&row.path).is_dir()) {
+    if let Some(Phase::Phone(t)) = st.phase {
+        return StatusView {
+            chip: t.chip().into(),
+            tone: Tone::Warn,
+            spinner: false,
+            // un téléphone n'est pas toujours là : rappeler sa dernière copie
+            detail: match (&st.saved, t) {
+                (Some(s), phone::Trouble::Absent) => saved_line(s),
+                (_, phone::Trouble::Absent) => "Branchez-le, puis « Actualiser »".into(),
+                (_, phone::Trouble::Locked) => "Choisir « Transfert de fichiers »".into(),
+                (_, phone::Trouble::Busy) => "Utilisé par un autre programme".into(),
+                (_, phone::Trouble::Denied) => "Le système refuse la lecture".into(),
+                (_, phone::Trouble::Lost) => "Ne répond plus".into(),
+                (_, phone::Trouble::Gone) => "Absent du téléphone".into(),
+            },
+            bar: None,
+        };
+    }
+    if st.phase == Some(Phase::Missing)
+        || (st.phase.is_none() && row.phone().is_none() && !Path::new(&row.path).is_dir())
+    {
         return StatusView {
             chip: "Introuvable".into(),
             tone: Tone::Warn,
@@ -265,7 +318,7 @@ fn status_view(row: &Row, strict_mirror: bool, checking: bool) -> StatusView {
             }
             v
         }
-        Some(Phase::Missing | Phase::InsideBackup) => unreachable!(),
+        Some(Phase::Missing | Phase::InsideBackup | Phase::Phone(_)) => unreachable!(),
     }
 }
 
@@ -339,6 +392,8 @@ enum Dialog {
     ConfirmQuit,
     /// liste des copies différentes de l'original, pour les comparer
     Mismatches,
+    /// choix des dossiers d'un téléphone
+    AddPhone,
 }
 
 /// Demande issue du bilan affiché en bas.
@@ -381,6 +436,9 @@ struct App {
     /// dossiers de sauvegarde présents sur ce disque (un par ordinateur et
     /// par compte), protégés contre les copies récursives
     backup_folders: Vec<String>,
+    /// téléphones ajoutés, un dossier de sauvegarde chacun
+    phones: Vec<KnownPhone>,
+    phone_search: Option<PhoneSearch>,
     /// santé du disque de sauvegarde (None : en cours d'évaluation)
     health: Option<health::Report>,
     /// santé des disques de l'ordinateur qui portent les dossiers
@@ -416,6 +474,14 @@ struct App {
     autostart_error: Option<String>,
 }
 
+impl Drop for App {
+    /// Fenêtre fermée : les travaux en cours s'arrêtent (voir la fin de `main`).
+    fn drop(&mut self) {
+        let jobs = self.analysis.iter().map(|a| &a.cancel).chain(self.running.iter().map(|r| &r.cancel));
+        jobs.for_each(|c| c.store(true, Ordering::Relaxed));
+    }
+}
+
 impl App {
     fn new() -> Self {
         let mut app = App::empty(dest_base());
@@ -435,6 +501,8 @@ impl App {
             space: disk_space(app_dir()),
             last_backup: None,
             backup_folders: Vec::new(),
+            phones: Vec::new(),
+            phone_search: None,
             health: None,
             sources_health: None,
             health_rx: None,
@@ -474,7 +542,32 @@ impl App {
         if !v.contains(&self.dest) {
             v.push(self.dest.clone());
         }
+        v.extend(self.phones.iter().map(|k| self.root().join(&k.folder)));
         v
+    }
+
+    /// Dossier qui contient ceux des sauvegardes (la racine du disque).
+    fn root(&self) -> &Path {
+        self.dest.parent().unwrap_or(app_dir())
+    }
+
+    /// Dossier des sauvegardes d'une source : celui de cet ordinateur, ou
+    /// celui du téléphone.
+    fn dest_of(&self, path: &str) -> PathBuf {
+        let known = phone::Location::parse(path).and_then(|l| self.phones.iter().find(|k| k.serial == l.serial));
+        known.map_or_else(|| self.dest.clone(), |k| self.root().join(&k.folder))
+    }
+
+    fn phone_name(&self, serial: &str) -> &str {
+        self.phones.iter().find(|k| k.serial == serial).map_or("Téléphone", |k| k.name.as_str())
+    }
+
+    /// Emplacement d'une source, tel qu'affiché sous son nom.
+    fn where_is(&self, row: &Row) -> String {
+        match row.phone() {
+            Some(l) => format!("{} · {}", self.phone_name(&l.serial), phone::pretty(&l)),
+            None => short_path(&row.path),
+        }
     }
 
     fn skip_dirs(&self) -> Vec<PathBuf> {
@@ -490,6 +583,9 @@ impl App {
 
     /// Relation entre un dossier à sauvegarder et le disque de sauvegarde.
     fn overlap(&self, row: &Row) -> Overlap {
+        if row.phone().is_some() {
+            return Overlap::None;
+        }
         let src = engine::canon(Path::new(&row.path));
         if self.forbidden_dirs().iter().any(|f| engine::within(&src, &engine::canon(f))) {
             return Overlap::InsideBackup;
@@ -506,15 +602,19 @@ impl App {
     /// (« Téléchargements » plutôt que « Downloads »), rendu unique.
     fn add_named_row(&mut self, fallback: &str, path: String) {
         let name = folder_category(Path::new(&path)).unwrap_or_else(|| fallback.to_string());
-        let name = self.unique_category(&name, u64::MAX);
+        let name = self.unique_category(&name, None);
         self.add_row(name, path, true);
     }
 
-    /// Nom non encore pris par un autre dossier (les disques exFAT ignorent
-    /// la casse) : « Documents », puis « Documents 2 »…
-    fn unique_category(&self, name: &str, except_id: u64) -> String {
+    /// Nom non encore pris par un autre dossier du même appareil (`serial` :
+    /// téléphone ; `None` : cet ordinateur). Les disques exFAT ignorent la
+    /// casse : « Documents », puis « Documents 2 »…
+    fn unique_category(&self, name: &str, serial: Option<&str>) -> String {
         let taken = |n: &str| {
-            self.rows.iter().any(|r| r.id != except_id && sanitize(&r.category).to_lowercase() == n.to_lowercase())
+            self.rows.iter().any(|r| {
+                r.phone().map(|l| l.serial).as_deref() == serial
+                    && sanitize(&r.category).to_lowercase() == sanitize(n).to_lowercase()
+            })
         };
         let mut candidate = name.to_string();
         let mut k = 2;
@@ -548,7 +648,8 @@ impl App {
             self.start_health_check();
         }
         let mut jobs = Vec::new();
-        for r in &mut self.rows {
+        let dests: Vec<PathBuf> = self.rows.iter().map(|r| self.dest_of(&r.path)).collect();
+        for (r, dest) in self.rows.iter_mut().zip(dests) {
             let stale = !matches!(r.status.phase, Some(Phase::Done | Phase::Missing | Phase::InsideBackup));
             if all || stale {
                 r.status.phase = None;
@@ -557,7 +658,8 @@ impl App {
                     id: r.id,
                     category: r.category.clone(),
                     src: PathBuf::from(&r.path),
-                    });
+                    dest,
+                });
             }
         }
         if jobs.is_empty() {
@@ -629,6 +731,14 @@ impl App {
                 row.status.saved = saved;
             }
         }
+        if let Some(Value::Array(phones)) = cfg.get("phones") {
+            for k in phones {
+                let get = |f: &str| k.get(f).and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string);
+                if let (Some(serial), Some(name), Some(folder)) = (get("serial"), get("name"), get("folder")) {
+                    self.phones.push(KnownPhone { serial, name, folder: sanitize(&folder) });
+                }
+            }
+        }
         if self.rows.is_empty() {
             for (category, path) in detect_personal_folders() {
                 self.add_named_row(&category, path);
@@ -688,6 +798,9 @@ impl App {
             folders.push(name);
         }
         cfg.insert("backup_folders".into(), json!(folders));
+        let phones: Vec<Value> =
+            self.phones.iter().map(|k| json!({"serial": k.serial, "name": k.name, "folder": k.folder})).collect();
+        cfg.insert("phones".into(), Value::Array(phones));
         if let Some(t) = &self.last_backup {
             cfg.insert("last_backup".into(), json!(t));
         }
@@ -715,12 +828,88 @@ impl App {
             .pick_folder();
         if let Some(d) = picked {
             let cat = folder_category(&d).unwrap_or_else(|| "Dossier".into());
-            let cat = self.unique_category(&cat, u64::MAX);
+            let cat = self.unique_category(&cat, None);
             self.add_row(cat, d.to_string_lossy().into_owned(), true);
             self.persist_config();
             self.start_analysis(false);
             self.start_health_check();
         }
+    }
+
+    // ---------- téléphones ----------
+    /// Ouvre la boîte d'ajout et cherche un téléphone, jusqu'à en trouver un
+    /// lisible : l'utilisateur peut le brancher et le déverrouiller pendant ce
+    /// temps.
+    fn on_add_phone(&mut self, ctx: &egui::Context) {
+        let (tx, rx) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (cancel2, ctx2) = (cancel.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            let Some(session) = phone::Session::start(&cancel2) else { return };
+            while !cancel2.load(Ordering::Relaxed) {
+                let found = session.discover();
+                let done = found.is_ok();
+                if tx.send(found).is_err() || done {
+                    break;
+                }
+                ctx2.request_repaint();
+                for _ in 0..20 {
+                    if cancel2.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+            }
+            drop(session);
+            ctx2.request_repaint();
+        });
+        self.phone_search = Some(PhoneSearch { rx, cancel, state: None, chosen: HashSet::new() });
+        self.dialog = Some(Dialog::AddPhone);
+    }
+
+    fn poll_phone_search(&mut self) {
+        let Some(s) = &mut self.phone_search else { return };
+        while let Ok(found) = s.rx.try_recv() {
+            if let Ok(phones) = &found {
+                let listed: HashSet<&str> = self.rows.iter().map(|r| r.path.as_str()).collect();
+                let choices = phones.iter().flat_map(|f| &f.choices).filter(|c| c.suggested);
+                s.chosen = choices.map(|c| c.location.to_path()).filter(|a| !listed.contains(a.as_str())).collect();
+            }
+            s.state = Some(found);
+        }
+    }
+
+    /// Téléphone retenu, avec un dossier de sauvegarde à son nom. Deux
+    /// téléphones du même modèle ont chacun le leur.
+    fn know_phone(&mut self, serial: &str, name: &str) {
+        if self.phones.iter().any(|k| k.serial == serial) {
+            return;
+        }
+        let mut folder = sanitize(name);
+        let taken = |f: &str| {
+            let mut used = self.phones.iter().map(|k| k.folder.clone()).chain(self.backup_folders.iter().cloned());
+            let own = self.dest.file_name().map(|n| n.to_string_lossy().to_lowercase());
+            own.as_deref() == Some(&f.to_lowercase()) || used.any(|u| u.to_lowercase() == f.to_lowercase())
+        };
+        if taken(&folder) {
+            folder = sanitize(&format!("{name} {serial}"));
+        }
+        self.phones.push(KnownPhone { serial: serial.into(), name: name.into(), folder });
+    }
+
+    /// Ajoute à la liste les dossiers cochés dans la boîte.
+    fn add_chosen_folders(&mut self) {
+        let Some(mut search) = self.phone_search.take() else { return };
+        let Some(Ok(phones)) = search.state.take() else { return };
+        for f in &phones {
+            for c in f.choices.iter().filter(|c| search.chosen.contains(&c.location.to_path())) {
+                self.know_phone(&f.serial, &f.name);
+                let name = self.unique_category(&c.label, Some(&f.serial));
+                self.add_row(name, c.location.to_path(), true);
+            }
+        }
+        self.persist_config();
+        self.start_analysis(false);
     }
 
     fn push_log(&mut self, line: String) {
@@ -770,7 +959,8 @@ impl App {
             a.cancel.store(true, Ordering::Relaxed);
         }
         let mut jobs = Vec::new();
-        for r in self.rows.iter_mut() {
+        let dests: Vec<PathBuf> = self.rows.iter().map(|r| self.dest_of(&r.path)).collect();
+        for (r, dest) in self.rows.iter_mut().zip(dests) {
             let take = match &repair {
                 Some(todo) => todo.contains_key(&r.id),
                 None => r.enabled,
@@ -787,6 +977,7 @@ impl App {
                 id: r.id,
                 category: r.category.clone(),
                 src: PathBuf::from(&r.path),
+                dest,
             });
         }
         let is_repair = repair.is_some();
@@ -876,7 +1067,7 @@ impl App {
             let st = &r.status;
             match st.phase {
                 Some(Phase::Done) => {}
-                Some(Phase::Missing | Phase::InsideBackup) => continue,
+                Some(Phase::Missing | Phase::InsideBackup | Phase::Phone(_)) => continue,
                 _ => return None,
             }
             if !matches!(st.mode, Some(Mode::Analyze | Mode::Simulate)) {
@@ -994,6 +1185,7 @@ impl App {
         let mut bytes = 0u64;
         let mut known = 0;
         let mut errors = 0;
+        let mut unread = 0; // dossiers de téléphones illisibles pour l'instant
         let enabled: Vec<&Row> = self.rows.iter().filter(|r| r.enabled).collect();
         for r in &enabled {
             match r.status.phase {
@@ -1007,6 +1199,10 @@ impl App {
                     known += 1;
                 }
                 Some(Phase::Missing | Phase::InsideBackup) => known += 1,
+                Some(Phase::Phone(_)) => {
+                    known += 1;
+                    unread += 1;
+                }
                 _ => {}
             }
         }
@@ -1021,7 +1217,11 @@ impl App {
         if differing > 0 {
             return (format!("{} {}", plural(differing, "copie", "copies"), if differing > 1 { "différentes" } else { "différente" }), p.danger);
         }
-        if files == 0 && errors == 0 {
+        if files == 0 && errors == 0 && unread == enabled.len() {
+            (String::new(), p.muted)
+        } else if files == 0 && errors == 0 && unread > 0 {
+            ("Le reste est à jour".into(), p.success)
+        } else if files == 0 && errors == 0 {
             ("Tout est à jour".into(), p.success)
         } else if files == 0 {
             (plural(errors, "erreur", "erreurs"), p.danger)
@@ -1336,8 +1536,12 @@ impl App {
             }
             ui.add(
                 egui::Label::new(
-                    RichText::new("Dossiers de cet ordinateur. Cochez ceux à copier sur le disque de sauvegarde.")
-                        .color(p.muted),
+                    RichText::new(if self.rows.iter().any(|r| r.phone().is_some()) {
+                        "Dossiers de cet ordinateur et de vos téléphones. Cochez ceux à copier sur le disque de sauvegarde."
+                    } else {
+                        "Dossiers de cet ordinateur. Cochez ceux à copier sur le disque de sauvegarde."
+                    })
+                    .color(p.muted),
                 )
                 .wrap(),
             );
@@ -1373,9 +1577,21 @@ impl App {
                 self.persist_config();
             }
             ui.add_space(8.0);
-            let add = ui.add_enabled_ui(!locked, |ui| theme::button(ui, Kind::Ghost, Some(Icon::Plus), "Ajouter un dossier…"));
-            if add.inner.clicked() {
+            let (mut folder, mut phone) = (false, false);
+            ui.add_enabled_ui(!locked, |ui| {
+                ui.horizontal(|ui| {
+                    folder = theme::button(ui, Kind::Ghost, Some(Icon::Plus), "Ajouter un dossier…").clicked();
+                    phone = theme::button(ui, Kind::Ghost, Some(Icon::Phone), "Ajouter un téléphone…")
+                        .on_hover_text("Photos, vidéos et fichiers d'un téléphone Android branché en USB")
+                        .clicked();
+                });
+            });
+            if folder {
                 self.on_add_folder();
+            }
+            if phone {
+                let ctx = ui.ctx().clone();
+                self.on_add_phone(&ctx);
             }
         });
     }
@@ -1383,12 +1599,14 @@ impl App {
     fn folder_row(&mut self, ui: &mut Ui, i: usize, locked: bool) -> Option<RowAction> {
         let p = pal(ui);
         let enabled = ui.is_enabled() && !locked;
-        let dest_dir = self.dest.join(sanitize(&self.rows[i].category));
+        let dest_dir = self.dest_of(&self.rows[i].path).join(sanitize(&self.rows[i].category));
+        let location = self.where_is(&self.rows[i]);
+        let is_phone = self.rows[i].phone().is_some();
         let view = status_view(&self.rows[i], self.strict_mirror, self.analysis.is_some());
         let overlap = self.overlap(&self.rows[i]);
         let row = &mut self.rows[i];
         let name = row.category.as_str().to_string();
-        let missing = view.chip == "Introuvable";
+        let missing = view.chip == "Introuvable" || matches!(row.status.phase, Some(Phase::Phone(_)));
         let mut action = None;
 
         let w = ui.available_width();
@@ -1413,7 +1631,8 @@ impl App {
         let tile = Rect::from_center_size(pos2(rect.left() + 56.0, cy), Vec2::splat(34.0));
         let (fg, bg) = if missing { (p.warning, p.warning_soft) } else { (p.accent, p.accent_soft) };
         ui.painter().rect_filled(tile, CornerRadius::same(10), bg);
-        theme::icon(ui.painter(), Icon::Folder, Rect::from_center_size(tile.center(), Vec2::splat(18.0)), fg);
+        let ic = if is_phone { Icon::Phone } else { Icon::Folder };
+        theme::icon(ui.painter(), ic, Rect::from_center_size(tile.center(), Vec2::splat(18.0)), fg);
 
         let x = rect.left() + 84.0;
         let right = rect.right() - 40.0;
@@ -1421,7 +1640,7 @@ impl App {
         let text_w = right - status_w - 16.0 - x;
         let name_color = if row.enabled { p.text } else { p.muted };
         theme::paint_text(ui, pos2(x, cy - 21.0), &name, semibold(14.5), name_color, text_w);
-        theme::paint_text(ui, pos2(x, cy - 2.0), &short_path(&row.path), regular(12.5), p.muted, text_w);
+        theme::paint_text(ui, pos2(x, cy - 2.0), &location, regular(12.5), p.muted, text_w);
 
         // colonne d'état : pastille + détail, et barre « déjà sur le disque »
         let v = &view;
@@ -1457,7 +1676,11 @@ impl App {
             }
         }
 
-        let mut tip = format!("{}\nCopié dans : {}", row.path, dest_dir.display());
+        let origin = if is_phone { &location } else { &row.path };
+        let mut tip = format!("{origin}\nCopié dans : {}", dest_dir.display());
+        if let Some(Phase::Phone(t)) = row.status.phase {
+            tip.push_str(&format!("\n{t}"));
+        }
         match overlap {
             Overlap::ContainsBackup => tip.push_str(&format!(
                 "\nLe dossier de {APP_NAME} se trouve dans ce dossier : il n'est pas recopié dans lui-même."
@@ -1522,7 +1745,8 @@ impl App {
                     ui,
                     &mut self.strict_mirror,
                     "Miroir strict",
-                    "Supprime aussi du disque les fichiers effacés de l'ordinateur. Désactivé, rien n'est jamais effacé.",
+                    "Supprime aussi du disque les fichiers effacés de l'ordinateur (jamais ceux effacés d'un téléphone). \
+                     Désactivé, rien n'est jamais effacé.",
                     desc_color,
                 )
                 .changed()
@@ -1920,6 +2144,10 @@ impl App {
             self.mismatch_dialog(ctx);
             return;
         }
+        if matches!(self.dialog, Some(Dialog::AddPhone)) {
+            self.phone_dialog(ctx);
+            return;
+        }
         let confirm = match &self.dialog {
             None => return,
             Some(d) => matches!(d, Dialog::Confirm),
@@ -1991,6 +2219,95 @@ impl App {
                 self.allow_close = true;
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
+        }
+    }
+
+    /// Ajout d'un téléphone : marche à suivre tant qu'il n'est pas lisible,
+    /// puis choix des dossiers.
+    fn phone_dialog(&mut self, ctx: &egui::Context) {
+        let p = if ctx.global_style().visuals.dark_mode { theme::DARK } else { theme::LIGHT };
+        let frame = Frame::new()
+            .fill(p.card)
+            .stroke(Stroke::new(1.0, p.border))
+            .corner_radius(CornerRadius::same(14))
+            .inner_margin(Margin::same(24))
+            .shadow(Shadow { offset: [0, 10], blur: 30, spread: 0, color: Color32::from_black_alpha(60) });
+        let listed: HashSet<String> = self.rows.iter().map(|r| r.path.clone()).collect();
+        let Some(search) = &mut self.phone_search else {
+            self.dialog = None;
+            return;
+        };
+        let (mut add, mut close) = (false, false);
+        let resp = egui::Modal::new(egui::Id::unique("dialogue-telephone"))
+            .frame(frame)
+            .backdrop_color(Color32::from_black_alpha(90))
+            .show(ctx, |ui| {
+                ui.set_width(500.0);
+                ui.label(RichText::new("Ajouter un téléphone").font(semibold(18.0)).color(p.text));
+                ui.add_space(4.0);
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(
+                            "Téléphone Android branché en USB. Il est seulement lu : rien n'y est jamais écrit ni effacé.",
+                        )
+                        .color(p.muted),
+                    )
+                    .wrap(),
+                );
+                ui.add_space(10.0);
+                let mut ready = false;
+                match &search.state {
+                    Some(Ok(phones)) => {
+                        ready = true;
+                        Frame::new()
+                            .fill(p.sunken)
+                            .stroke(Stroke::new(1.0, p.border))
+                            .corner_radius(CornerRadius::same(10))
+                            .inner_margin(Margin::symmetric(12, 8))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
+                                    ui.spacing_mut().item_spacing.y = 0.0;
+                                    for f in phones {
+                                        phone_choices(ui, f, &listed, &mut search.chosen);
+                                    }
+                                });
+                            });
+                    }
+                    state => {
+                        if let Some(Err(t)) = state {
+                            theme::banner(p.warning_soft).show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.horizontal(|ui| {
+                                    let (r, _) = ui.allocate_exact_size(Vec2::splat(18.0), Sense::hover());
+                                    theme::icon(ui.painter(), Icon::Phone, r.shrink(1.0), p.warning);
+                                    ui.add(egui::Label::new(RichText::new(t.advice()).color(p.text)).wrap());
+                                });
+                            });
+                            ui.add_space(8.0);
+                        }
+                        ui.horizontal(|ui| {
+                            ui.add(egui::Spinner::new().size(16.0).color(p.accent));
+                            ui.label(RichText::new("Recherche du téléphone…").color(p.muted));
+                        });
+                    }
+                }
+                ui.add_space(18.0);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ready {
+                        let n = search.chosen.len();
+                        let txt = if n == 0 { "Ajouter".into() } else { format!("Ajouter {}", plural(n as u64, "dossier", "dossiers")) };
+                        add = ui.add_enabled_ui(n > 0, |ui| theme::button(ui, Kind::Primary, None, &txt)).inner.clicked();
+                    }
+                    close = theme::button(ui, Kind::Secondary, None, "Annuler").clicked();
+                });
+            });
+        if add {
+            self.dialog = None;
+            self.add_chosen_folders();
+        } else if close || resp.should_close() {
+            self.dialog = None;
+            self.phone_search = None;
         }
     }
 
@@ -2076,15 +2393,33 @@ impl App {
         let title = if self.dry_run { "Lancer la simulation ?" } else { "Démarrer la sauvegarde ?" };
         ui.label(RichText::new(title).font(semibold(18.0)).color(p.text));
         ui.add_space(4.0);
-        ui.label(RichText::new("Ces dossiers seront copiés sur le disque de sauvegarde, dans :").color(p.muted));
+        let jobs: Vec<&Row> = self.rows.iter().filter(|r| r.enabled).collect();
+        let mut dests: Vec<PathBuf> = jobs.iter().map(|r| self.dest_of(&r.path)).collect();
+        dests.sort();
+        dests.dedup();
+        let (intro, dest) = match dests.as_slice() {
+            [one] => ("Ces dossiers seront copiés sur le disque de sauvegarde, dans :", one.clone()),
+            _ => ("Ces dossiers seront copiés dans un dossier par appareil, sur le disque de sauvegarde :", self.root().to_path_buf()),
+        };
+        ui.label(RichText::new(intro).color(p.muted));
         let w = ui.available_width();
         let (r, _) = ui.allocate_exact_size(vec2(w, 20.0), Sense::hover());
-        theme::paint_text(ui, r.min, &self.dest.display().to_string(), semibold(13.5), p.text, w);
+        theme::paint_text(ui, r.min, &dest.display().to_string(), semibold(13.5), p.text, w);
         ui.add_space(6.0);
 
-        let jobs: Vec<&Row> = self.rows.iter().filter(|r| r.enabled).collect();
-        let missing: Vec<&str> =
-            jobs.iter().filter(|r| !Path::new(&r.path).is_dir()).map(|r| r.category.as_str()).collect();
+        let absent = |r: &Row| r.phone().is_none() && !Path::new(&r.path).is_dir();
+        let missing: Vec<&str> = jobs.iter().filter(|r| absent(r)).map(|r| r.category.as_str()).collect();
+        // un avis par téléphone illisible à la dernière vérification
+        let mut phones: Vec<String> = Vec::new();
+        for r in &jobs {
+            if let (Some(l), Some(Phase::Phone(t))) = (r.phone(), r.status.phase) {
+                let who = if t == phone::Trouble::Gone { r.category.as_str() } else { self.phone_name(&l.serial) };
+                let text = format!("{who} : {} Sinon, il sera ignoré.", t.advice());
+                if !phones.contains(&text) {
+                    phones.push(text);
+                }
+            }
+        }
         let overlaps: Vec<(Overlap, &str)> = jobs
             .iter()
             .filter(|r| Path::new(&r.path).is_dir())
@@ -2106,16 +2441,19 @@ impl App {
                     for r in &jobs {
                         let w = ui.available_width();
                         let (rect, _) = ui.allocate_exact_size(vec2(w, 40.0), Sense::hover());
-                        let gone = !Path::new(&r.path).is_dir() || inside.contains(&r.category.as_str());
+                        let trouble = matches!(r.status.phase, Some(Phase::Phone(_)));
+                        let gone = absent(r) || trouble || inside.contains(&r.category.as_str());
                         let color = if gone { p.warning } else { p.accent };
                         let ic = Rect::from_center_size(pos2(rect.left() + 9.0, rect.center().y), Vec2::splat(16.0));
-                        theme::icon(ui.painter(), Icon::Folder, ic, color);
+                        let shape = if r.phone().is_some() { Icon::Phone } else { Icon::Folder };
+                        theme::icon(ui.painter(), shape, ic, color);
                         let x = rect.left() + 28.0;
                         let tw = rect.right() - x;
                         let name_col = if gone { p.muted } else { p.text };
                         let name = r.category.as_str();
                         theme::paint_text(ui, pos2(x, rect.top() + 2.0), name, semibold(13.5), name_col, tw);
-                        theme::paint_text(ui, pos2(x, rect.top() + 21.0), &r.path, regular(12.0), p.muted, tw);
+                        let place = if r.phone().is_some() { self.where_is(r) } else { r.path.clone() };
+                        theme::paint_text(ui, pos2(x, rect.top() + 21.0), &place, regular(12.0), p.muted, tw);
                     }
                 });
             });
@@ -2155,6 +2493,9 @@ impl App {
                 p.warning_soft,
                 "Miroir strict : les fichiers effacés de l'ordinateur seront aussi supprimés du disque de sauvegarde.",
             );
+        }
+        for text in &phones {
+            notice(ui, Icon::Phone, p.warning, p.warning_soft, text);
         }
         if !missing.is_empty() {
             let txt = if missing.len() == 1 {
@@ -2196,6 +2537,34 @@ impl App {
     }
 }
 
+/// Dossiers d'un téléphone, à cocher.
+fn phone_choices(ui: &mut Ui, f: &phone::Found, listed: &HashSet<String>, chosen: &mut HashSet<String>) {
+    let p = pal(ui);
+    ui.label(RichText::new(&f.name).font(semibold(14.0)).color(p.text));
+    ui.add_space(4.0);
+    let free: Vec<&phone::Choice> = f.choices.iter().filter(|c| !listed.contains(&c.location.to_path())).collect();
+    if free.is_empty() {
+        let txt = if f.choices.is_empty() { "Aucun dossier." } else { "Tous ses dossiers sont déjà dans la liste." };
+        ui.label(RichText::new(txt).color(p.muted));
+    }
+    for c in free {
+        let address = c.location.to_path();
+        let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0), Sense::click());
+        if resp.clicked() && !chosen.remove(&address) {
+            chosen.insert(address.clone());
+        }
+        let on = chosen.contains(&address);
+        resp.widget_info(|| WidgetInfo::selected(Role::CheckBox, true, on, &c.label));
+        let hot = ui.rect_contains_pointer(rect);
+        let cy = rect.center().y;
+        theme::paint_checkbox(ui, resp.id, Rect::from_center_size(pos2(rect.left() + 10.0, cy), Vec2::splat(18.0)), on, hot);
+        let hint = if c.label == "Android media" { "  (photos reçues par WhatsApp…)" } else { "" };
+        let color = if on { p.text } else { p.muted };
+        theme::paint_text(ui, pos2(rect.left() + 28.0, cy - 9.0), &format!("{}{hint}", c.label), regular(13.5), color, rect.width() - 32.0);
+    }
+    ui.add_space(6.0);
+}
+
 /// Chemin affiché : le dossier personnel devient « ~ » (Linux, macOS).
 fn short_path(path: &str) -> String {
     if cfg!(windows) {
@@ -2234,6 +2603,7 @@ impl eframe::App for App {
         self.poll_health();
         self.poll_analysis();
         self.poll_worker();
+        self.poll_phone_search();
         if self.running.is_some() {
             ctx.request_repaint_after(Duration::from_millis(250));
         }
@@ -2301,7 +2671,10 @@ fn mismatch_links(ui: &mut Ui, m: &engine::Mismatch) {
             format!("Ouvrir :\n{}", p.display())
         }
     };
-    if theme::link(ui, "Original").on_hover_text(tip(&m.original)).clicked() {
+    if phone::is_phone_path(&m.original.to_string_lossy()) {
+        let p = pal(ui);
+        ui.label(RichText::new("Sur le téléphone").font(regular(12.5)).color(p.muted));
+    } else if theme::link(ui, "Original").on_hover_text(tip(&m.original)).clicked() {
         open_file(&m.original);
     }
     if theme::link(ui, "Copie").on_hover_text(tip(&m.copy)).clicked() {
@@ -2427,6 +2800,8 @@ fn main() -> eframe::Result {
             Ok(Box::new(app))
         }),
     );
+    // fenêtre déjà fermée : au plus le temps que le téléphone finisse sa liste
+    phone::finish(Duration::from_secs(40));
     drop(lock);
     result
 }
@@ -2665,6 +3040,117 @@ mod tests {
         std::fs::remove_dir_all(&base).unwrap();
     }
 
+    /// Ajout d'un téléphone par la fenêtre, sauvegarde, contrôle et
+    /// débranchement, avec un téléphone simulé.
+    #[test]
+    fn ui_phone_flow() {
+        let base = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("target/test-ui-tel-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let tel = base.join("telephone");
+        for d in ["DCIM/Camera", "Download", "Ringtones"] {
+            std::fs::create_dir_all(tel.join(d)).unwrap();
+        }
+        std::fs::write(tel.join("DCIM/Camera/a.jpg"), vec![1u8; 50_000]).unwrap();
+        std::fs::write(tel.join("DCIM/Camera/b.jpg"), vec![2u8; 50_000]).unwrap();
+        std::fs::write(tel.join("Download/billet.pdf"), "pdf").unwrap();
+        let docs = base.join("Documents");
+        std::fs::create_dir_all(&docs).unwrap();
+        std::fs::write(docs.join("note.txt"), "bonjour").unwrap();
+        let dest = base.join("Disque/moi pc");
+        let copies = base.join("Disque/Acme Phone sim-fenetre");
+        let mut app = App::empty(dest.clone());
+        app.add_row("Documents".into(), docs.display().to_string(), true);
+        let mut h = harness(app);
+        wait_check(&mut h);
+        let chips = |h: &Harness<'static, App>| -> Vec<String> {
+            let a = h.state();
+            a.rows.iter().map(|r| status_view(r, a.strict_mirror, false).chip).collect()
+        };
+
+        // rien de branché : la boîte dit quoi faire, puis trouve le téléphone
+        h.get_by_label("Ajouter un téléphone…").click();
+        h.run_steps(6);
+        let unplug = phone::tests::simulate("sim-fenetre", &tel);
+        let t0 = Instant::now();
+        let mine = |h: &Harness<'static, App>| {
+            let s = h.state().phone_search.as_ref().unwrap();
+            matches!(&s.state, Some(Ok(f)) if f.iter().any(|f| f.serial == "sim-fenetre"))
+        };
+        while !mine(&h) {
+            assert!(t0.elapsed() < Duration::from_secs(15), "téléphone introuvable");
+            std::thread::sleep(Duration::from_millis(20));
+            h.step();
+            // un autre test a pu brancher le sien au même moment
+            if matches!(h.state().phone_search.as_ref().unwrap().state, Some(Ok(_))) && !mine(&h) {
+                let ctx = h.state().ctx.clone().unwrap();
+                h.state_mut().on_add_phone(&ctx);
+            }
+        }
+        // ne garde que ce téléphone, si un autre test en a branché un
+        let s = h.state_mut().phone_search.as_mut().unwrap();
+        s.chosen.retain(|a| a.contains("sim-fenetre"));
+        assert_eq!(s.chosen.len(), 2, "les sonneries ne sont pas cochées d'office : {:?}", s.chosen);
+        h.run_steps(4);
+        h.get_by_label("Ajouter 2 dossiers").click();
+        h.run_steps(2);
+        wait_check(&mut h);
+        assert!(h.state().dialog.is_none());
+        assert_eq!(chips(&h), ["Jamais sauvegardé", "Jamais sauvegardé", "Jamais sauvegardé"]);
+        assert!(!copies.exists(), "la vérification ne doit rien écrire");
+
+        // un dossier par appareil ; dates conservées
+        run_backup(&mut h);
+        assert!(h.query_by_label_contains("4 fichiers copiés et vérifiés").is_some());
+        assert_eq!(chips(&h), ["À jour", "À jour", "À jour"]);
+        assert_eq!(std::fs::read(copies.join("DCIM/Camera/b.jpg")).unwrap(), vec![2u8; 50_000]);
+        assert!(dest.join("Documents/note.txt").exists() && copies.join("Download/billet.pdf").exists());
+        assert!(!copies.join("Ringtones").exists());
+
+        // corruption silencieuse et changement de fuseau horaire : la première
+        // se voit au contrôle, le second ne fait rien recopier
+        let bad = copies.join("DCIM/Camera/b.jpg");
+        let t = std::fs::metadata(&bad).unwrap().modified().unwrap();
+        let mut d = std::fs::read(&bad).unwrap();
+        d[40_000] = 9;
+        std::fs::write(&bad, d).unwrap();
+        filetime::set_file_mtime(&bad, filetime::FileTime::from_system_time(t - Duration::from_secs(7200))).unwrap();
+        let wait_run = |h: &mut Harness<'static, App>| {
+            h.run_steps(3);
+            let t0 = Instant::now();
+            while h.state().running.is_some() || h.state().analysis.is_some() {
+                assert!(t0.elapsed() < Duration::from_secs(20), "le travail ne se termine pas");
+                std::thread::sleep(Duration::from_millis(20));
+                h.step();
+            }
+            h.run_steps(6);
+        };
+        h.get_by_label("Vérifier les copies").click();
+        wait_run(&mut h);
+        assert_eq!(h.state().last_verify.as_ref().map(|v| (v.identical, v.mismatched, v.outdated)), Some((3, 1, 0)));
+        assert!(h.query_by_label("Sur le téléphone").is_some(), "l'original ne s'ouvre pas depuis l'ordinateur");
+        h.get_by_label("Recopier ces fichiers").click();
+        wait_run(&mut h);
+        assert_eq!(std::fs::read(&bad).unwrap()[40_000], 2);
+
+        // photo effacée du téléphone : sa copie reste, même en miroir strict
+        std::fs::remove_file(tel.join("DCIM/Camera/a.jpg")).unwrap();
+        h.state_mut().strict_mirror = true;
+        run_backup(&mut h);
+        assert_eq!(h.state().outcome.as_ref().unwrap().stats.deleted, 0);
+        assert!(copies.join("DCIM/Camera/a.jpg").exists());
+
+        // débranché : signalé, et les copies restent
+        unplug();
+        h.get_by_label("Actualiser").click();
+        h.step();
+        wait_check(&mut h);
+        assert_eq!(chips(&h), ["À jour", "Non branché", "Non branché"]);
+        run_backup(&mut h);
+        assert_eq!(h.state().outcome.as_ref().unwrap().stats.errors, 1);
+        assert!(copies.join("DCIM/Camera/a.jpg").exists() && bad.exists());
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
     /// Noms de dossiers et de fichiers d'autres langues : les polices
     /// embarquées doivent les afficher (le harnais de test échoue sur un
     /// caractère manquant).
@@ -2820,6 +3306,50 @@ mod tests {
         };
         shot("1-accueil-clair", egui::Theme::Light, checked(), &|_| {});
         shot("2-accueil-sombre", egui::Theme::Dark, checked(), &|_| {});
+        // téléphones : l'un branché, l'autre non ; boîte d'ajout et confirmation
+        let phones = || {
+            let mut a = checked();
+            a.rows.truncate(3);
+            for (serial, name) in [("S1", "Samsung SM-S908B"), ("P1", "Google Pixel 9")] {
+                a.know_phone(serial, name);
+                a.add_row("DCIM".into(), format!("mtp://{serial}/Stockage interne/DCIM"), true);
+            }
+            let r = FolderReport {
+                files: 6642, bytes: 58 << 30, skipped: 6600, skipped_bytes: 57 << 30, copied: 42, copied_bytes: 1 << 30, ..Default::default()
+            };
+            a.rows[3].status = FolderStatus { phase: Some(Phase::Done), mode: Some(Mode::Analyze), report: r, saved: None };
+            a.rows[4].status.phase = Some(Phase::Phone(phone::Trouble::Absent));
+            a.rows[4].status.saved = Some(Saved { when: "2026-12-08T18:42:00".into(), files: 5140, bytes: 21 << 30 });
+            a
+        };
+        let search = |state| {
+            let (tx, rx) = mpsc::channel();
+            std::mem::forget(tx);
+            Some(PhoneSearch { rx, cancel: Arc::default(), state, chosen: HashSet::new() })
+        };
+        shot("15-telephones", egui::Theme::Light, phones(), &|_| {});
+        shot("16-telephones-confirmation-sombre", egui::Theme::Dark, phones(), &|h| {
+            h.get_by_label("Démarrer la sauvegarde").click();
+        });
+        let mut a = phones();
+        a.dialog = Some(Dialog::AddPhone);
+        a.phone_search = search(Some(Err(phone::Trouble::Locked)));
+        shot("17-telephone-verrouille", egui::Theme::Light, a, &|_| {});
+        let mut a = phones();
+        a.dialog = Some(Dialog::AddPhone);
+        let folders = ["DCIM", "Pictures", "Android/media", "Documents", "Download", "Movies", "Music", "Ringtones", phone::LOOSE];
+        let choices: Vec<phone::Choice> = folders
+            .iter()
+            .map(|f| {
+                let l = phone::Location { serial: "X".into(), storage: "Stockage interne".into(), folder: f.to_string() };
+                phone::Choice { label: l.label(), location: l, suggested: *f != "Ringtones" }
+            })
+            .collect();
+        a.phone_search = search(None);
+        let s = a.phone_search.as_mut().unwrap();
+        s.chosen = choices.iter().filter(|c| c.suggested).map(|c| c.location.to_path()).collect();
+        s.state = Some(Ok(vec![phone::Found { serial: "X".into(), name: "Samsung SM-S908B".into(), choices }]));
+        shot("18-telephone-dossiers-sombre", egui::Theme::Dark, a, &|_| {});
         // vérification en cours
         let mut a = make();
         a.rows[0].status = FolderStatus {

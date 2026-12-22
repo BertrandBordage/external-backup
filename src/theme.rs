@@ -201,6 +201,7 @@ pub enum Icon {
     ChevronDown,
     ChevronRight,
     Refresh,
+    Phone,
 }
 
 pub fn icon(painter: &egui::Painter, icon: Icon, r: Rect, color: Color32) {
@@ -229,6 +230,15 @@ pub fn icon(painter: &egui::Painter, icon: Icon, r: Rect, color: Color32) {
             );
             painter.line(vec![p(3.0, 8.5), p(4.5, 3.0), p(11.5, 3.0), p(13.0, 8.5)], stroke);
             painter.circle_filled(p(11.5, 11.0), 1.0 * s, color);
+        }
+        Icon::Phone => {
+            painter.rect_stroke(
+                Rect::from_min_max(p(4.0, 1.2), p(12.0, 14.8)),
+                CornerRadius::same((1.8 * s) as u8),
+                stroke,
+                StrokeKind::Middle,
+            );
+            painter.line_segment([p(7.0, 12.4), p(9.0, 12.4)], stroke);
         }
         Icon::Plus => {
             painter.line_segment([p(8.0, 3.0), p(8.0, 13.0)], stroke);

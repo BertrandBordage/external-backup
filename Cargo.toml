@@ -9,7 +9,11 @@ xxhash-rust = { version = "0.8", features = ["xxh3"] }
 chrono = { version = "0.4.45", default-features = false, features = ["clock"] }
 eframe = { version = "0.38.0", default-features = false, features = ["glow", "wayland", "x11"] }
 filetime = "0.2.30"
+# téléphones Android (MTP), sans bibliothèque système ; `futures` : exécution
+# de ses fonctions asynchrones
+futures = { version = "0.3", default-features = false, features = ["std", "executor"] }
 gethostname = "1.1.0"
+mtp-rs = "0.43.1"
 rfd = { version = "0.18.0", default-features = false, features = ["xdg-portal"] }
 serde_json = "1.0.157"
 unicode-normalization = "0.1.26"
@@ -36,6 +40,8 @@ strip = true
 opt-level = 3
 
 [dev-dependencies]
+# téléphone simulé, pour les tests
+mtp-rs = { version = "0.43.1", features = ["virtual-device"] }
 egui_kittest = { version = "0.38.0", features = ["eframe", "snapshot", "wgpu"] }
 
 # Sous GNOME/Wayland, chaque application dessine sa propre barre de titre :

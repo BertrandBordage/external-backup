@@ -54,7 +54,7 @@ fn hash_reader(r: &mut impl Read, buf: &mut [u8]) -> io::Result<Digest> {
 }
 
 /// Copie `src` dans `out` en calculant l'empreinte de ce qui a été lu.
-pub fn copy_hashing(src: &mut File, out: &mut File) -> io::Result<Digest> {
+pub fn copy_hashing(src: &mut impl Read, out: &mut File) -> io::Result<Digest> {
     let mut buf = vec![0u8; BUF];
     let mut h = Xxh3::new();
     loop {
@@ -71,10 +71,10 @@ pub fn copy_hashing(src: &mut File, out: &mut File) -> io::Result<Digest> {
     Ok(h.digest128())
 }
 
-/// Empreinte d'un fichier, lecture ordinaire (côté ordinateur).
-pub fn hash_file(path: &Path) -> io::Result<Digest> {
+/// Empreinte d'un original (fichier de l'ordinateur ou du téléphone).
+pub fn hash_original(src: &mut impl Read) -> io::Result<Digest> {
     let mut buf = vec![0u8; BUF];
-    hash_reader(&mut File::open(path)?, &mut buf)
+    hash_reader(src, &mut buf)
 }
 
 /// Empreinte d'un fichier telle qu'elle est réellement sur le disque.
@@ -132,11 +132,11 @@ fn fallback(path: &Path, a: &mut Aligned) -> io::Result<Digest> {
     hash_reader(&mut f, a.buf())
 }
 
-/// Compare deux fichiers octet par octet (la copie lue sur le disque) :
+/// Compare un original et sa copie octet par octet (la copie lue sur le disque) :
 /// position du premier octet différent et nombre d'octets différents (une
 /// différence de taille compte pour les octets en trop).
-pub fn compare(original: &Path, copy: &Path) -> io::Result<(u64, u64)> {
-    let mut a = io::BufReader::with_capacity(BUF, File::open(original)?);
+pub fn compare(original: impl Read, copy: &Path) -> io::Result<(u64, u64)> {
+    let mut a = io::BufReader::with_capacity(BUF, original);
     let mut b = io::BufReader::with_capacity(BUF, File::open(copy)?);
     let (mut first, mut count, mut pos) = (None, 0u64, 0u64);
     let mut ba = vec![0u8; 64 * 1024];
@@ -201,14 +201,14 @@ mod tests {
             assert_eq!(h, xxhash_rust::xxh3::xxh3_128(&data));
             assert_eq!(hash_from_disk(&dst).unwrap(), h, "taille {size}");
             assert_eq!(fallback(&dst, &mut Aligned::new()).unwrap(), h, "repli, taille {size}");
-            assert_eq!(hash_file(&dst).unwrap(), h);
+            assert_eq!(hash_original(&mut File::open(&dst).unwrap()).unwrap(), h);
         }
         // un octet de différence se voit
         let p = dir.join("dst-4097");
         let mut d = std::fs::read(&p).unwrap();
         d[4096] ^= 1;
         std::fs::write(&p, d).unwrap();
-        assert_ne!(hash_from_disk(&p).unwrap(), hash_file(&dir.join("src-4097")).unwrap());
+        assert_ne!(hash_from_disk(&p).unwrap(), hash_original(&mut File::open(dir.join("src-4097")).unwrap()).unwrap());
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -223,9 +223,9 @@ mod tests {
         data[70_000] = 6;
         data[150_000] = 7;
         std::fs::write(&b, &data).unwrap();
-        assert_eq!(compare(&a, &b).unwrap(), (70_000, 2));
+        assert_eq!(compare(File::open(&a).unwrap(), &b).unwrap(), (70_000, 2));
         std::fs::write(&b, &data[..100_000]).unwrap(); // copie tronquée
-        assert_eq!(compare(&a, &b).unwrap(), (70_000, 1 + 100_000));
+        assert_eq!(compare(File::open(&a).unwrap(), &b).unwrap(), (70_000, 1 + 100_000));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
